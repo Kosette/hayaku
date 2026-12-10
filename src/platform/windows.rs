@@ -337,53 +337,110 @@ fn broadcast_env_change() {
     }
 }
 
+struct TempScriptGuard(PathBuf);
+
+impl Drop for TempScriptGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 pub async fn run_lifecycle_scripts(
     phase: &str,
     scripts: &[String],
     ctx: &ScriptContext,
 ) -> Result<()> {
-    let shell = if which_exists("pwsh.exe") {
-        "pwsh.exe"
-    } else if which_exists("powershell.exe") {
-        "powershell.exe"
-    } else {
+    let Some(shell) = find_powershell() else {
         return Ok(());
     };
 
-    let prelude = format!(
-        "$app = '{}'; $version = '{}'; $bucket = '{}'; $architecture = '{}'; $global = ${}; \
-         $dir = '{}'; $original_dir = '{}'; $persist_dir = '{}'; $scoopdir = '{}';\n",
-        ps_escape(&ctx.app),
-        ps_escape(&ctx.version),
-        ps_escape(ctx.bucket.as_deref().unwrap_or("")),
-        ps_escape(&ctx.architecture),
-        if ctx.global { "true" } else { "false" },
-        ps_escape(&ctx.dir.to_string_lossy()),
-        ps_escape(&ctx.original_dir.to_string_lossy()),
-        ps_escape(&ctx.persist_dir.to_string_lossy()),
-        ps_escape(&ctx.scoop_dir.to_string_lossy()),
-    );
-    let body = format!("{prelude}{}", scripts.join("\n"));
+    let buckets_dir = ctx.scoop_dir.join("buckets");
+    let cache_dir = ctx.scoop_dir.join("cache");
 
-    let status = tokio::process::Command::new(shell)
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &body,
-        ])
-        .current_dir(&ctx.dir)
+    // 注入 Scoop 标准变量 + 高频轻量辅助函数（保持默认 ErrorActionPreference=Continue 以兼容现有清单）
+    let prelude = format!(
+        r#"$app = '{app}'
+$version = '{version}'
+$bucket = '{bucket}'
+$architecture = '{arch}'
+$global = ${global}
+$dir = '{dir}'
+$original_dir = '{orig_dir}'
+$persist_dir = '{persist_dir}'
+$scoopdir = '{scoop_dir}'
+$bucketsdir = '{buckets_dir}'
+$cachedir = '{cache_dir}'
+$manifest = $null
+foreach ($mf in @('scoop-manifest.json', 'manifest.json')) {{
+    $mfp = Join-Path $dir $mf
+    if (Test-Path -LiteralPath $mfp) {{
+        try {{ $manifest = Get-Content -LiteralPath $mfp -Raw -Encoding UTF8 | ConvertFrom-Json }} catch {{}}
+        break
+    }}
+}}
+function ensure($d) {{ if ($d -and !(Test-Path -LiteralPath $d)) {{ New-Item -ItemType Directory -Path $d -Force | Out-Null }}; return $d }}
+function info($msg) {{ Write-Host "INFO  $msg" }}
+function warn($msg) {{ Write-Host "WARN  $msg" -ForegroundColor Yellow }}
+function error($msg) {{ Write-Host "ERROR $msg" -ForegroundColor Red }}
+function success($msg) {{ Write-Host $msg -ForegroundColor Green }}
+function bucketsdir() {{ return $bucketsdir }}
+function appdir($name, $g) {{ return (Join-Path (Join-Path $scoopdir 'apps') $name) }}
+function persistdir($name, $g) {{ return (Join-Path (Join-Path $scoopdir 'persist') $name) }}
+function is_admin() {{
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $p = New-Object Security.Principal.WindowsPrincipal($id)
+    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}}
+"#,
+        app = ps_escape(&ctx.app),
+        version = ps_escape(&ctx.version),
+        bucket = ps_escape(ctx.bucket.as_deref().unwrap_or("")),
+        arch = ps_escape(&ctx.architecture),
+        global = if ctx.global { "true" } else { "false" },
+        dir = ps_escape(&ctx.dir.to_string_lossy()),
+        orig_dir = ps_escape(&ctx.original_dir.to_string_lossy()),
+        persist_dir = ps_escape(&ctx.persist_dir.to_string_lossy()),
+        scoop_dir = ps_escape(&ctx.scoop_dir.to_string_lossy()),
+        buckets_dir = ps_escape(&buckets_dir.to_string_lossy()),
+        cache_dir = ps_escape(&cache_dir.to_string_lossy()),
+    );
+
+    // 显式写入 UTF-8 BOM，避免 Windows PowerShell 5.1 按系统 ANSI 编码读取导致中文路径乱码
+    let body = format!("\u{feff}{prelude}\n{}\n", scripts.join("\n"));
+
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let script_path = std::env::temp_dir().join(format!("hk-{phase}-{pid}-{nanos}.ps1"));
+    fs::write(&script_path, body.as_bytes()).map_err(|e| HayakuError::io_path(&script_path, e))?;
+    let _guard = TempScriptGuard(script_path.clone());
+
+    // 修复 post_uninstall 时 ctx.dir 已被删除导致 current_dir 报错的 Bug
+    let work_dir = if ctx.dir.is_dir() {
+        ctx.dir.as_path()
+    } else if ctx.scoop_dir.is_dir() {
+        ctx.scoop_dir.as_path()
+    } else {
+        Path::new(".")
+    };
+
+    let status = tokio::process::Command::new(&shell)
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&script_path)
+        .current_dir(work_dir)
+        .stdin(std::process::Stdio::null())
         .status()
         .await
         .map_err(|e| HayakuError::ExternalTool {
-            tool: shell.to_string(),
+            tool: shell.display().to_string(),
             message: format!("failed to run {phase} script: {e}"),
         })?;
 
     if !status.success() {
         return Err(HayakuError::ExternalTool {
-            tool: shell.to_string(),
+            tool: shell.display().to_string(),
             message: format!("{phase} script exited with status {status}"),
         });
     }
@@ -394,13 +451,24 @@ fn ps_escape(s: &str) -> String {
     s.replace('\'', "''")
 }
 
-fn which_exists(exe: &str) -> bool {
-    if let Some(paths) = std::env::var_os("PATH") {
-        for p in std::env::split_paths(&paths) {
-            if p.join(exe).is_file() {
-                return true;
+fn find_powershell() -> Option<PathBuf> {
+    for exe in ["pwsh.exe", "powershell.exe"] {
+        if let Some(paths) = std::env::var_os("PATH") {
+            for p in std::env::split_paths(&paths) {
+                let candidate = p.join(exe);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
     }
-    false
+    // 兜底：即使 PATH 被精简也能找到系统自带的 Windows PowerShell
+    if let Some(sys_root) = std::env::var_os("SystemRoot") {
+        let fallback =
+            PathBuf::from(sys_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        if fallback.is_file() {
+            return Some(fallback);
+        }
+    }
+    None
 }
