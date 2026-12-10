@@ -8,6 +8,7 @@ use crate::core::persist::unlink_persist_entries;
 use crate::core::shim::remove_app_shims;
 use crate::core::state::{
     find_installed_app, list_app_versions, list_installed_apps, read_installed_app,
+    resolve_manifest_json,
 };
 use crate::error::{HayakuError, Result};
 use crate::manifest::Manifest;
@@ -58,7 +59,7 @@ pub async fn run(paths: &ScoopPaths, args: UninstallArgs) -> Result<()> {
         let current_dir = paths.app_current_dir(&inst.name, is_global);
         let persist_app_dir = paths.app_persist_dir(&inst.name, is_global);
 
-        let manifest_path = inst.current_dir.join("manifest.json");
+        let manifest_path = resolve_manifest_json(&inst.current_dir);
         let resolved = Manifest::from_file(&manifest_path)
             .ok()
             .map(|m| m.resolve_for_arch(&inst.architecture));
@@ -123,11 +124,12 @@ pub async fn run(paths: &ScoopPaths, args: UninstallArgs) -> Result<()> {
                 .map_err(|e| HayakuError::Other(e.to_string()))??;
         }
 
-        if let Some(ref res) = resolved {
-            if !args.no_scripts && !res.post_uninstall.is_empty() {
-                platform::run_lifecycle_scripts("post_uninstall", &res.post_uninstall, &script_ctx)
-                    .await?;
-            }
+        if let Some(ref res) = resolved
+            && !args.no_scripts
+            && !res.post_uninstall.is_empty()
+        {
+            platform::run_lifecycle_scripts("post_uninstall", &res.post_uninstall, &script_ctx)
+                .await?;
         }
 
         println!(
@@ -149,7 +151,7 @@ fn find_reverse_dependents(
         if app.name.eq_ignore_ascii_case(target) {
             continue;
         }
-        let manifest_path = app.current_dir.join("manifest.json");
+        let manifest_path = resolve_manifest_json(&app.current_dir);
         let Ok(bytes) = std::fs::read(&manifest_path) else {
             continue;
         };

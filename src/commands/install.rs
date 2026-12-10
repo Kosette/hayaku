@@ -16,7 +16,9 @@ use crate::core::fs_ops::{atomic_remove_dir_parallel, swap_current_link};
 use crate::core::lock::AppLock;
 use crate::core::persist::{link_persist_entries, unlink_persist_entries};
 use crate::core::shim::{create_app_shims, remove_app_shims};
-use crate::core::state::{InstallInfo, read_installed_app, write_install_info};
+use crate::core::state::{
+    InstallInfo, read_installed_app, resolve_manifest_json, write_install_info,
+};
 use crate::error::{HayakuError, Result};
 use crate::manifest::Manifest;
 use crate::manifest::spec::AppSpec;
@@ -214,16 +216,17 @@ async fn install_single_node(
 
     // Check existing installation status
     let existing = read_installed_app(paths, &node.name, opts.global);
-    if let Some(ref inst) = existing {
-        if !opts.is_update && !opts.force {
-            if node.explicit {
-                return Err(HayakuError::AppAlreadyInstalled(
-                    node.name.clone(),
-                    inst.version.clone(),
-                ));
-            }
-            return Ok(None);
+    if let Some(ref inst) = existing
+        && !opts.is_update
+        && !opts.force
+    {
+        if node.explicit {
+            return Err(HayakuError::AppAlreadyInstalled(
+                node.name.clone(),
+                inst.version.clone(),
+            ));
         }
+        return Ok(None);
     }
 
     // Acquire non-blocking per-app advisory lock
@@ -345,7 +348,7 @@ async fn install_single_node(
     // If updating from an older version, clean up previous shims & env entries
     let old_manifest = existing
         .as_ref()
-        .and_then(|inst| Manifest::from_file(&inst.current_dir.join("manifest.json")).ok())
+        .and_then(|inst| Manifest::from_file(&resolve_manifest_json(&inst.current_dir)).ok())
         .map(|m| m.resolve_for_arch(&node.resolved.architecture));
 
     if let Some(ref old_m) = old_manifest {
@@ -397,7 +400,7 @@ async fn install_single_node(
     }
 
     // Write manifest.json and install.json into the new version directory
-    let saved_manifest = version_dir.join("manifest.json");
+    let saved_manifest = version_dir.join("scoop-manifest.json");
     fs::write(&saved_manifest, &node.raw_manifest)
         .map_err(|e| HayakuError::io_path(&saved_manifest, e))?;
 

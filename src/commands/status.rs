@@ -122,7 +122,7 @@ fn check_single_app(
 }
 
 fn find_missing_deps(app: &InstalledApp, installed_names: &HashSet<String>) -> Vec<String> {
-    let manifest_path = app.current_dir.join("manifest.json");
+    let manifest_path = crate::core::state::resolve_manifest_json(&app.current_dir);
     let Ok(bytes) = std::fs::read(&manifest_path) else {
         return Vec::new();
     };

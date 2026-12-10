@@ -16,13 +16,12 @@ pub struct BucketGitMeta {
 pub fn read_bucket_meta(bucket_dir: &Path, manifests_dir: &Path) -> BucketGitMeta {
     let mut meta = BucketGitMeta::default();
 
-    if let Ok(md) = fs::metadata(manifests_dir) {
-        if let Ok(modified) = md.modified() {
-            if let Ok(dur) = modified.duration_since(UNIX_EPOCH) {
-                meta.dir_mtime_secs = dur.as_secs();
-                meta.dir_mtime_nanos = dur.subsec_nanos();
-            }
-        }
+    if let Ok(md) = fs::metadata(manifests_dir)
+        && let Ok(modified) = md.modified()
+        && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
+    {
+        meta.dir_mtime_secs = dur.as_secs();
+        meta.dir_mtime_nanos = dur.subsec_nanos();
     }
 
     let Some(git_dir) = resolve_git_dir(bucket_dir) else {
@@ -73,10 +72,10 @@ fn read_head_oid(git_dir: &Path) -> Option<String> {
                 if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
                     continue;
                 }
-                if let Some((oid, r)) = line.split_once(' ') {
-                    if r.trim() == ref_name {
-                        return Some(oid.trim().to_string());
-                    }
+                if let Some((oid, r)) = line.split_once(' ')
+                    && r.trim() == ref_name
+                {
+                    return Some(oid.trim().to_string());
                 }
             }
         }
@@ -97,12 +96,11 @@ fn read_origin_url(git_dir: &Path) -> Option<String> {
             in_origin = trimmed.eq_ignore_ascii_case("[remote \"origin\"]");
             continue;
         }
-        if in_origin {
-            if let Some((k, v)) = trimmed.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("url") {
-                    return Some(v.trim().to_string());
-                }
-            }
+        if in_origin
+            && let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("url")
+        {
+            return Some(v.trim().to_string());
         }
     }
     None
@@ -111,26 +109,25 @@ fn read_origin_url(git_dir: &Path) -> Option<String> {
 fn read_last_updated_unix(git_dir: &Path) -> Option<i64> {
     // Fast path: parse timestamp from last line of `.git/logs/HEAD`
     // Format: `<old> <new> <name> <<email>> <unix_ts> <tz>\t<msg>`
-    if let Ok(log) = fs::read_to_string(git_dir.join("logs").join("HEAD")) {
-        if let Some(last_line) = log.lines().rev().find(|l| !l.trim().is_empty()) {
-            let before_tab = last_line.split('\t').next().unwrap_or(last_line);
-            let parts: Vec<&str> = before_tab.split_whitespace().collect();
-            if parts.len() >= 2 {
-                if let Ok(ts) = parts[parts.len() - 2].parse::<i64>() {
-                    return Some(ts);
-                }
-            }
+    if let Ok(log) = fs::read_to_string(git_dir.join("logs").join("HEAD"))
+        && let Some(last_line) = log.lines().rev().find(|l| !l.trim().is_empty())
+    {
+        let before_tab = last_line.split('\t').next().unwrap_or(last_line);
+        let parts: Vec<&str> = before_tab.split_whitespace().collect();
+        if parts.len() >= 2
+            && let Ok(ts) = parts[parts.len() - 2].parse::<i64>()
+        {
+            return Some(ts);
         }
     }
 
     // Fallback: FETCH_HEAD or HEAD mtime
     for file in ["FETCH_HEAD", "HEAD"] {
-        if let Ok(md) = fs::metadata(git_dir.join(file)) {
-            if let Ok(t) = md.modified() {
-                if let Ok(d) = t.duration_since(UNIX_EPOCH) {
-                    return Some(d.as_secs() as i64);
-                }
-            }
+        if let Ok(md) = fs::metadata(git_dir.join(file))
+            && let Ok(t) = md.modified()
+            && let Ok(d) = t.duration_since(UNIX_EPOCH)
+        {
+            return Some(d.as_secs() as i64);
         }
     }
     None

@@ -169,14 +169,14 @@ pub async fn download_item(
     // 1. Local `file://` URL support (great for offline manifests & tests)
     if let Some(local_path) = item.fetch_url.strip_prefix("file://") {
         let src = PathBuf::from(local_path);
-        if !opts.skip_hash {
-            if let Some(ref expected) = item.hash {
-                let src_clone = src.clone();
-                let exp_clone = expected.clone();
-                tokio::task::spawn_blocking(move || verify_file_hash(&src_clone, &exp_clone))
-                    .await
-                    .map_err(|e| HayakuError::Other(e.to_string()))??;
-            }
+        if !opts.skip_hash
+            && let Some(ref expected) = item.hash
+        {
+            let src_clone = src.clone();
+            let exp_clone = expected.clone();
+            tokio::task::spawn_blocking(move || verify_file_hash(&src_clone, &exp_clone))
+                .await
+                .map_err(|e| HayakuError::Other(e.to_string()))??;
         }
         return Ok(src);
     }
@@ -461,14 +461,12 @@ async fn download_parallel_ranged(
     drop(shared_file);
     pb.finish_and_clear();
 
-    if !skip_hash {
-        if let Some(exp) = expected_hash {
-            let dest_c = dest.to_path_buf();
-            let exp_c = exp.to_string();
-            tokio::task::spawn_blocking(move || verify_file_hash(&dest_c, &exp_c))
-                .await
-                .map_err(|e| HayakuError::Other(e.to_string()))??;
-        }
+    if !skip_hash && let Some(exp) = expected_hash {
+        let dest_c = dest.to_path_buf();
+        let exp_c = exp.to_string();
+        tokio::task::spawn_blocking(move || verify_file_hash(&dest_c, &exp_c))
+            .await
+            .map_err(|e| HayakuError::Other(e.to_string()))??;
     }
 
     Ok(())

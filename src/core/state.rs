@@ -66,12 +66,11 @@ pub fn list_installed_apps(paths: &ScoopPaths) -> Vec<InstalledApp> {
         if let Ok(rd) = fs::read_dir(&apps_dir) {
             for e in rd.filter_map(|r| r.ok()) {
                 let path = e.path();
-                if path.is_dir() {
-                    if let Some(name) = e.file_name().to_str() {
-                        if !name.starts_with('.') {
-                            entries.push((name.to_string(), path, global));
-                        }
-                    }
+                if path.is_dir()
+                    && let Some(name) = e.file_name().to_str()
+                    && !name.starts_with('.')
+                {
+                    entries.push((name.to_string(), path, global));
                 }
             }
         }
@@ -109,7 +108,7 @@ fn inspect_app_dir(name: &str, app_dir: &Path, global: bool) -> Option<Installed
                 .map(|s| s.to_string())
         });
         let ver = resolved_ver
-            .or_else(|| read_manifest_version(&current.join("manifest.json")))
+            .or_else(|| read_manifest_version(&resolve_manifest_json(&current)))
             .unwrap_or_else(|| "unknown".to_string());
         (current.clone(), ver, false)
     } else {
@@ -120,16 +119,17 @@ fn inspect_app_dir(name: &str, app_dir: &Path, global: bool) -> Option<Installed
             .filter(|e| e.path().is_dir())
             .filter_map(|e| e.file_name().into_string().ok())
             .find(|n| n != "current" && !n.starts_with('.'));
-        let Some(ver) = fallback_ver else {
-            return None;
-        };
+        let ver = fallback_ver?;
         (app_dir.join(&ver), ver, true)
     };
 
-    let install_json_path = active_dir.join("install.json");
+    let install_json_path = resolve_install_json(&active_dir);
     let info: InstallInfo = fs::read_to_string(&install_json_path)
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .and_then(|s| {
+            let clean = s.strip_prefix('\u{feff}').unwrap_or(&s);
+            serde_json::from_str(clean).ok()
+        })
         .unwrap_or_default();
 
     let updated_unix = fs::metadata(&active_dir)
@@ -168,8 +168,8 @@ fn read_manifest_version(manifest_path: &Path) -> Option<String> {
 }
 
 pub fn write_install_info(dir: &Path, info: &InstallInfo) -> Result<()> {
-    let target = dir.join("install.json");
-    let tmp = dir.join("install.json.tmp");
+    let target = dir.join("scoop-install.json");
+    let tmp = dir.join("scoop-install.json.tmp");
     let content = serde_json::to_string_pretty(info).map_err(|e| HayakuError::Json {
         context: target.display().to_string(),
         source: e,
@@ -195,4 +195,22 @@ pub fn list_app_versions(app_dir: &Path) -> Vec<String> {
         .collect();
     versions.sort();
     versions
+}
+
+pub fn resolve_install_json(dir: &Path) -> PathBuf {
+    let prefixed = dir.join("scoop-install.json");
+    if prefixed.is_file() {
+        prefixed
+    } else {
+        dir.join("install.json")
+    }
+}
+
+pub fn resolve_manifest_json(dir: &Path) -> PathBuf {
+    let prefixed = dir.join("scoop-manifest.json");
+    if prefixed.is_file() {
+        prefixed
+    } else {
+        dir.join("manifest.json")
+    }
 }

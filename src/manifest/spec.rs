@@ -131,9 +131,8 @@ pub fn resolve_manifest(paths: &ScoopPaths, spec: &AppSpec) -> Result<ManifestLo
 
     // Fallback: check installed app's manifest.json (for locally/URL-installed apps)
     for global in [false, true] {
-        let installed_manifest = paths
-            .app_current_dir(&spec.name, global)
-            .join("manifest.json");
+        let installed_manifest =
+            crate::core::state::resolve_manifest_json(&paths.app_current_dir(&spec.name, global));
         if installed_manifest.is_file() {
             return Ok(ManifestLocation {
                 app: spec.name.clone(),

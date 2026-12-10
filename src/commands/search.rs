@@ -48,10 +48,8 @@ impl Matcher {
                     | b'\\'
             )
         });
-        if has_regex_meta {
-            if let Ok(re) = RegexBuilder::new(q).case_insensitive(true).build() {
-                return Self::Regex(re);
-            }
+        if has_regex_meta && let Ok(re) = RegexBuilder::new(q).case_insensitive(true).build() {
+            return Self::Regex(re);
         }
         Self::Substring(q.to_ascii_lowercase())
     }

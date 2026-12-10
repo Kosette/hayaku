@@ -34,27 +34,24 @@ pub fn load_or_build_index(paths: &ScoopPaths, bypass_cache: bool) -> IndexBuffe
 
     let cache_path = paths.index_cache_path();
 
-    if !bypass_cache {
-        if let Some(buf) = load_mmap_index(&cache_path) {
-            if let Some(archived) = buf.as_archived() {
-                if is_cache_completely_fresh(archived, &current_metas) {
-                    return buf;
-                }
-                // Incremental rebuild: reuse unchanged buckets, rescan only dirty/new ones
-                let rebuilt = rebuild_incremental(Some(archived), &current_metas);
-                if let Some(saved) = save_index_atomic(&cache_path, &rebuilt) {
-                    return saved;
-                }
-            }
+    if !bypass_cache
+        && let Some(buf) = load_mmap_index(&cache_path)
+        && let Some(archived) = buf.as_archived()
+    {
+        if is_cache_completely_fresh(archived, &current_metas) {
+            return buf;
+        }
+        // Incremental rebuild: reuse unchanged buckets, rescan only dirty/new ones
+        let rebuilt = rebuild_incremental(Some(archived), &current_metas);
+        if let Some(saved) = save_index_atomic(&cache_path, &rebuilt) {
+            return saved;
         }
     }
 
     // Full cold parallel build
     let built = rebuild_incremental(None, &current_metas);
-    if !bypass_cache {
-        if let Some(saved) = save_index_atomic(&cache_path, &built) {
-            return saved;
-        }
+    if !bypass_cache && let Some(saved) = save_index_atomic(&cache_path, &built) {
+        return saved;
     }
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&built)
         .expect("serializing BucketIndex should not fail");
@@ -99,10 +96,10 @@ fn rebuild_incremental(
     let buckets: Vec<IndexedBucket> = current
         .par_iter()
         .map(|(name, mdir, meta)| {
-            if let Some(cached) = cached_map.get(name.as_str()) {
-                if bucket_matches_meta(cached, meta) {
-                    return deserialize_archived_bucket(cached);
-                }
+            if let Some(cached) = cached_map.get(name.as_str())
+                && bucket_matches_meta(cached, meta)
+            {
+                return deserialize_archived_bucket(cached);
             }
             scan_bucket_parallel(name, mdir, meta)
         })

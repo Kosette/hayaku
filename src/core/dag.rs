@@ -87,10 +87,8 @@ fn dfs_resolve(
     }
 
     if visited.contains(&key) {
-        if explicit {
-            if let Some(node) = planned_map.get_mut(&key) {
-                node.explicit = true;
-            }
+        if explicit && let Some(node) = planned_map.get_mut(&key) {
+            node.explicit = true;
         }
         return Ok(());
     }

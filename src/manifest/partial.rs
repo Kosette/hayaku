@@ -46,18 +46,18 @@ impl IndexManifest {
             if let Some(field) = bf {
                 match field {
                     BinField::Single(e) => {
-                        if let Some(n) = e.display_name() {
-                            if !names.iter().any(|x: &String| x.eq_ignore_ascii_case(&n)) {
-                                names.push(n);
-                            }
+                        if let Some(n) = e.display_name()
+                            && !names.iter().any(|x: &String| x.eq_ignore_ascii_case(&n))
+                        {
+                            names.push(n);
                         }
                     }
                     BinField::Multiple(list) => {
                         for e in list {
-                            if let Some(n) = e.display_name() {
-                                if !names.iter().any(|x: &String| x.eq_ignore_ascii_case(&n)) {
-                                    names.push(n);
-                                }
+                            if let Some(n) = e.display_name()
+                                && !names.iter().any(|x: &String| x.eq_ignore_ascii_case(&n))
+                            {
+                                names.push(n);
                             }
                         }
                     }
