@@ -1,8 +1,18 @@
+use chrono::{DateTime, Local};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
-pub type MultiProgressRef = MultiProgress;
 use owo_colors::OwoColorize;
 use std::io::{self, BufWriter, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Format an optional Unix timestamp (seconds) in local time as `YYYY-MM-DD HH:MM:SS`.
+pub fn format_local_timestamp(ts: Option<i64>) -> String {
+    ts.and_then(|secs| DateTime::from_timestamp(secs, 0))
+        .map(|dt| {
+            let local: DateTime<Local> = dt.with_timezone(&Local);
+            local.format("%Y-%m-%d %H:%M:%S").to_string()
+        })
+        .unwrap_or_default()
+}
 
 static COLOR_ENABLED: AtomicBool = AtomicBool::new(true);
 

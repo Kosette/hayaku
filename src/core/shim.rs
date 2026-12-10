@@ -12,12 +12,11 @@ pub fn create_app_shims(
 ) -> Result<()> {
     let shims_dir = paths.shims_dir(global);
     let current_dir = paths.app_current_dir(app, global);
-    let scoop_root = paths.base_dir(global);
 
     for bin in bins {
-        let rel = bin.target.replace('\\', "/");
+        let rel = crate::core::fs_ops::normalize_rel_path(&bin.target);
         let target = current_dir.join(&rel);
-        platform::create_shim(&shims_dir, scoop_root, &target, &bin.alias, &bin.args)?;
+        platform::create_shim(&shims_dir, &paths.root, &target, &bin.alias, &bin.args)?;
     }
     Ok(())
 }

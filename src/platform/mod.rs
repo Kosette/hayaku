@@ -24,6 +24,10 @@ pub struct ScriptContext {
     pub original_dir: PathBuf,
     pub persist_dir: PathBuf,
     pub scoop_dir: PathBuf,
+    pub global_dir: PathBuf,
+    pub buckets_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub manifest_path: Option<PathBuf>,
 }
 
 /// Detect the default Scoop architecture string for the current host.

@@ -367,8 +367,7 @@ impl Manifest {
     }
 
     pub fn parse_str(raw: &str, context: &str) -> Result<Self> {
-        // Strip UTF-8 BOM if present (some Windows Scoop manifests contain BOM)
-        let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        let clean = crate::core::fs_ops::strip_utf8_bom_str(raw);
         serde_json::from_str(clean).map_err(|e| HayakuError::Json {
             context: context.to_string(),
             source: e,
@@ -605,4 +604,223 @@ pub fn parse_scoop_url(raw: &str) -> (String, String) {
         });
 
     (without_frag.to_string(), filename)
+}
+
+/// Longest known Scoop template variable name (`original_dir`, 12 bytes).
+const MAX_SCOOP_VAR_NAME_LEN: usize = 12;
+
+/// Context for expanding Scoop manifest template variables (e.g. `$dir`, `$persist_dir`, `$version`)
+/// in `notes`, `env_set`, and `shortcuts` arguments.
+#[derive(Debug, Clone)]
+pub struct ScoopVarContext {
+    pub app: String,
+    pub version: String,
+    pub dir: std::path::PathBuf,
+    pub original_dir: std::path::PathBuf,
+    pub persist_dir: std::path::PathBuf,
+    pub scoop_dir: std::path::PathBuf,
+    pub global_dir: std::path::PathBuf,
+    pub buckets_dir: std::path::PathBuf,
+    pub cache_dir: std::path::PathBuf,
+}
+
+impl ScoopVarContext {
+    pub fn from_paths(
+        paths: &crate::config::ScoopPaths,
+        app: &str,
+        version: &str,
+        global: bool,
+    ) -> Self {
+        Self {
+            app: app.to_string(),
+            version: version.to_string(),
+            dir: paths.app_current_dir(app, global),
+            original_dir: paths.app_version_dir(app, version, global),
+            persist_dir: paths.app_persist_dir(app, global),
+            scoop_dir: paths.root.clone(),
+            global_dir: paths.global_root.clone(),
+            buckets_dir: paths.buckets_dir(),
+            cache_dir: paths.cache.clone(),
+        }
+    }
+
+    pub fn with_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.dir = dir;
+        self
+    }
+
+    /// Expand Scoop variables (`$var` and `${var}`, ASCII case-insensitive) in strict $O(N)$ single pass:
+    /// - Uses `memchr` to jump directly to `$` bytes (UTF-8 safe because `$`, `{`, `}`, `` ` `` and ASCII
+    ///   identifier bytes never appear as UTF-8 continuation bytes).
+    /// - Caps `${...}` lookahead to `MAX_SCOOP_VAR_NAME_LEN`, preventing quadratic scans on unclosed `${`.
+    /// - Respects PowerShell backtick escaping (`` `$dir `` -> literal `$dir`).
+    /// - Never double-expands substituted values or partially matches identifiers like `$dir_other`.
+    pub fn expand_str(&self, input: &str) -> String {
+        let bytes = input.as_bytes();
+        let len = bytes.len();
+        let Some(first_dollar) = memchr::memchr(b'$', bytes) else {
+            return input.to_string();
+        };
+
+        let mut out = String::with_capacity(len + 32);
+        let mut last = 0usize;
+        let mut i = first_dollar;
+
+        while i < len {
+            let Some(rel) = memchr::memchr(b'$', &bytes[i..]) else {
+                break;
+            };
+            let dollar = i + rel;
+
+            // PowerShell backtick escape: `` `$var `` -> literal `$var`
+            if dollar > last && bytes[dollar - 1] == b'`' {
+                out.push_str(&input[last..dollar - 1]);
+                out.push('$');
+                i = dollar + 1;
+                last = i;
+                continue;
+            }
+
+            // Form 1: `${var}` with bounded lookahead (strictly O(N))
+            if dollar + 1 < len && bytes[dollar + 1] == b'{' {
+                let name_start = dollar + 2;
+                let search_end = (name_start + MAX_SCOOP_VAR_NAME_LEN + 1).min(len);
+                if let Some(rel_close) = memchr::memchr(b'}', &bytes[name_start..search_end]) {
+                    let var_name = &input[name_start..name_start + rel_close];
+                    if let Some(val) = self.resolve_var(var_name) {
+                        out.push_str(&input[last..dollar]);
+                        out.push_str(&val);
+                        i = name_start + rel_close + 1;
+                        last = i;
+                        continue;
+                    }
+                }
+                i = dollar + 1;
+                continue;
+            }
+
+            // Form 2: `$var` (read full identifier `[A-Za-z0-9_]+`)
+            let start = dollar + 1;
+            let mut end = start;
+            while end < len && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if end > start {
+                let var_name = &input[start..end];
+                if let Some(val) = self.resolve_var(var_name) {
+                    out.push_str(&input[last..dollar]);
+                    out.push_str(&val);
+                    i = end;
+                    last = i;
+                    continue;
+                }
+            }
+
+            i = dollar + 1;
+        }
+
+        if last == 0 {
+            return input.to_string();
+        }
+        out.push_str(&input[last..]);
+        out
+    }
+
+    pub fn expand_lines(&self, lines: &[String]) -> Vec<String> {
+        lines.iter().map(|line| self.expand_str(line)).collect()
+    }
+
+    fn resolve_var(&self, name: &str) -> Option<std::borrow::Cow<'_, str>> {
+        use std::borrow::Cow;
+        if name.eq_ignore_ascii_case("dir") {
+            Some(self.dir.to_string_lossy())
+        } else if name.eq_ignore_ascii_case("original_dir") {
+            Some(self.original_dir.to_string_lossy())
+        } else if name.eq_ignore_ascii_case("persist_dir") {
+            Some(self.persist_dir.to_string_lossy())
+        } else if name.eq_ignore_ascii_case("version") {
+            Some(Cow::Borrowed(&self.version))
+        } else if name.eq_ignore_ascii_case("app") {
+            Some(Cow::Borrowed(&self.app))
+        } else if name.eq_ignore_ascii_case("scoopdir") {
+            Some(self.scoop_dir.to_string_lossy())
+        } else if name.eq_ignore_ascii_case("globaldir") {
+            Some(self.global_dir.to_string_lossy())
+        } else if name.eq_ignore_ascii_case("bucketsdir") {
+            Some(self.buckets_dir.to_string_lossy())
+        } else if name.eq_ignore_ascii_case("cachedir") {
+            Some(self.cache_dir.to_string_lossy())
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn sample_ctx() -> ScoopVarContext {
+        ScoopVarContext {
+            app: "vscode".into(),
+            version: "1.95.0".into(),
+            dir: PathBuf::from(r"C:\Scoop\apps\vscode\current"),
+            original_dir: PathBuf::from(r"C:\Scoop\apps\vscode\1.95.0"),
+            persist_dir: PathBuf::from(r"C:\Scoop\persist\vscode"),
+            scoop_dir: PathBuf::from(r"C:\Scoop"),
+            global_dir: PathBuf::from(r"C:\ProgramData\scoop"),
+            buckets_dir: PathBuf::from(r"C:\Scoop\buckets"),
+            cache_dir: PathBuf::from(r"C:\Scoop\cache"),
+        }
+    }
+
+    #[test]
+    fn test_scoop_var_expansion() {
+        let ctx = sample_ctx();
+
+        assert_eq!(
+            ctx.expand_str(r#"reg import "$dir\install-context.reg""#),
+            r#"reg import "C:\Scoop\apps\vscode\current\install-context.reg""#
+        );
+        assert_eq!(
+            ctx.expand_str(r#"${dir}\a $Dir\b $persist_dir\c $original_dir $version $app"#),
+            r#"C:\Scoop\apps\vscode\current\a C:\Scoop\apps\vscode\current\b C:\Scoop\persist\vscode\c C:\Scoop\apps\vscode\1.95.0 1.95.0 vscode"#
+        );
+        // Must not partially match unknown identifiers starting with a known prefix
+        assert_eq!(
+            ctx.expand_str("keep $dir_extra and $unknown untouched"),
+            "keep $dir_extra and $unknown untouched"
+        );
+    }
+
+    #[test]
+    fn test_scoop_var_edge_cases() {
+        let ctx = sample_ctx();
+
+        // Backtick escape preserves literal `$dir`
+        assert_eq!(
+            ctx.expand_str(r#"literal `$dir vs real $dir"#),
+            r#"literal $dir vs real C:\Scoop\apps\vscode\current"#
+        );
+        // Unclosed `${` and nested `${` handled in O(N) without panicking
+        assert_eq!(
+            ctx.expand_str("${unclosed ${dir} and ${very_long_unclosed_name"),
+            r#"${unclosed C:\Scoop\apps\vscode\current and ${very_long_unclosed_name"#
+        );
+        // Multi-byte UTF-8 (Chinese characters)
+        assert_eq!(
+            ctx.expand_str(r#"请运行 "$dir\安装右键菜单.reg"（版本 $version）"#),
+            r#"请运行 "C:\Scoop\apps\vscode\current\安装右键菜单.reg"（版本 1.95.0）"#
+        );
+        // No double-expansion even if a substituted value itself contains `$app`
+        let tricky = ScoopVarContext {
+            dir: PathBuf::from(r"C:\Users\$app\scoop\apps\vscode\current"),
+            ..ctx
+        };
+        assert_eq!(
+            tricky.expand_str("$dir"),
+            r"C:\Users\$app\scoop\apps\vscode\current"
+        );
+    }
 }

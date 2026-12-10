@@ -209,10 +209,11 @@ fn load_config(path: &Path) -> Result<ScoopConfig> {
         return Ok(ScoopConfig::default());
     }
     let raw = fs::read_to_string(path).map_err(|e| HayakuError::io_path(path, e))?;
-    if raw.trim().is_empty() {
+    let clean = crate::core::fs_ops::strip_utf8_bom_str(&raw);
+    if clean.trim().is_empty() {
         return Ok(ScoopConfig::default());
     }
-    serde_json::from_str(&raw).map_err(|e| HayakuError::Json {
+    serde_json::from_str(clean).map_err(|e| HayakuError::Json {
         context: path.display().to_string(),
         source: e,
     })

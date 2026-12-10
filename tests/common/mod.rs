@@ -172,10 +172,10 @@ impl MockHttpServer {
 
                     let mut range_hdr: Option<String> = None;
                     for line in lines {
-                        if let Some((k, v)) = line.split_once(':') {
-                            if k.eq_ignore_ascii_case("Range") {
-                                range_hdr = Some(v.trim().to_string());
-                            }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("Range")
+                        {
+                            range_hdr = Some(v.trim().to_string());
                         }
                     }
 
@@ -202,27 +202,23 @@ impl MockHttpServer {
 
                     get_cc.fetch_add(1, Ordering::SeqCst);
 
-                    if let Some(rh) = range_hdr {
-                        if let Some(spec) = rh.strip_prefix("bytes=") {
-                            if let Some((s, e)) = spec.split_once('-') {
-                                if let (Ok(start), Ok(end)) =
-                                    (s.parse::<usize>(), e.parse::<usize>())
-                                {
-                                    if start <= end && end < body.len() {
-                                        range_cc.fetch_add(1, Ordering::SeqCst);
-                                        let slice = &body[start..=end];
-                                        let hdr = format!(
-                                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                            body.len(),
-                                            slice.len()
-                                        );
-                                        let _ = sock.write_all(hdr.as_bytes()).await;
-                                        let _ = sock.write_all(slice).await;
-                                        return;
-                                    }
-                                }
-                            }
-                        }
+                    if let Some(rh) = range_hdr
+                        && let Some(spec) = rh.strip_prefix("bytes=")
+                        && let Some((s, e)) = spec.split_once('-')
+                        && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
+                        && start <= end
+                        && end < body.len()
+                    {
+                        range_cc.fetch_add(1, Ordering::SeqCst);
+                        let slice = &body[start..=end];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len(),
+                            slice.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                        return;
                     }
 
                     let hdr = format!(

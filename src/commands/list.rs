@@ -1,4 +1,3 @@
-use chrono::{DateTime, Local};
 use regex::RegexBuilder;
 use std::io::{self, BufWriter, Write};
 
@@ -61,14 +60,7 @@ pub async fn run(paths: &ScoopPaths, args: ListArgs) -> Result<()> {
 }
 
 fn format_app_row(app: &InstalledApp) -> Vec<String> {
-    let updated = app
-        .updated_unix
-        .and_then(|ts| DateTime::from_timestamp(ts, 0))
-        .map(|dt| {
-            let local: DateTime<Local> = dt.with_timezone(&Local);
-            local.format("%Y-%m-%d %H:%M:%S").to_string()
-        })
-        .unwrap_or_default();
+    let updated = ui::format_local_timestamp(app.updated_unix);
 
     let name = if app.failed {
         ui::style_red(&app.name)

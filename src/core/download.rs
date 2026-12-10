@@ -5,7 +5,7 @@ use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, RANGE};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
@@ -119,8 +119,7 @@ pub fn build_http_client(paths: &ScoopPaths) -> Result<reqwest::Client> {
         let p = proxy_str.trim();
         if p.eq_ignore_ascii_case("none") {
             builder = builder.no_proxy();
-        }
-        if !p.is_empty() && !p.eq_ignore_ascii_case("none") && !p.eq_ignore_ascii_case("default") {
+        } else if !p.is_empty() && !p.eq_ignore_ascii_case("default") {
             let proxy_url = if p.contains("://") {
                 p.to_string()
             } else {
@@ -144,32 +143,37 @@ pub struct DownloadOptions {
     pub chunks: usize,
 }
 
+/// Shared execution context for downloading app artifacts.
+pub struct DownloadContext<'a> {
+    pub client: &'a reqwest::Client,
+    pub paths: &'a ScoopPaths,
+    pub opts: &'a DownloadOptions,
+    pub mp: &'a MultiProgress,
+    pub cancel: CancellationToken,
+}
+
 /// Download (or retrieve from cache) a single `DownloadItem` with streaming or ranged parallel I/O
 /// and cryptographic hash verification.
 pub async fn download_item(
-    client: &reqwest::Client,
-    paths: &ScoopPaths,
+    ctx: &DownloadContext<'_>,
     app: &str,
     version: &str,
     item: &DownloadItem,
-    opts: &DownloadOptions,
-    mp: &MultiProgress,
-    cancel: CancellationToken,
 ) -> Result<PathBuf> {
-    if cancel.is_cancelled() {
+    if ctx.cancel.is_cancelled() {
         return Err(HayakuError::Cancelled);
     }
 
-    tokio::fs::create_dir_all(&paths.cache)
+    tokio::fs::create_dir_all(&ctx.paths.cache)
         .await
-        .map_err(|e| HayakuError::io_path(&paths.cache, e))?;
+        .map_err(|e| HayakuError::io_path(&ctx.paths.cache, e))?;
 
-    let cache_path = cache_file_path(paths, app, version, &item.raw_url);
+    let cache_path = cache_file_path(ctx.paths, app, version, &item.raw_url);
 
     // 1. Local `file://` URL support (great for offline manifests & tests)
     if let Some(local_path) = item.fetch_url.strip_prefix("file://") {
         let src = PathBuf::from(local_path);
-        if !opts.skip_hash
+        if !ctx.opts.skip_hash
             && let Some(ref expected) = item.hash
         {
             let src_clone = src.clone();
@@ -182,8 +186,8 @@ pub async fn download_item(
     }
 
     // 2. Cache hit fast path
-    if !opts.no_cache && cache_path.is_file() {
-        if opts.skip_hash || item.hash.is_none() {
+    if !ctx.opts.no_cache && cache_path.is_file() {
+        if ctx.opts.skip_hash || item.hash.is_none() {
             return Ok(cache_path);
         }
         let cp = cache_path.clone();
@@ -198,12 +202,10 @@ pub async fn download_item(
         let _ = tokio::fs::remove_file(&cache_path).await;
     }
 
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let tmp_path = cache_path.with_extension(format!("download.{pid}.{nanos}"));
+    let tmp_path = cache_path.with_extension(format!(
+        "download.{}",
+        crate::core::fs_ops::unique_temp_suffix()
+    ));
 
     let range_threshold = std::env::var("HAYAKU_RANGE_THRESHOLD")
         .ok()
@@ -211,46 +213,22 @@ pub async fn download_item(
         .unwrap_or(DEFAULT_RANGE_THRESHOLD);
 
     // Probe server for multi-connection ranged download support when chunks > 1
-    let range_info = if opts.chunks > 1 {
-        probe_range_support(client, &item.fetch_url).await
+    let range_info = if ctx.opts.chunks > 1 {
+        probe_range_support(ctx.client, &item.fetch_url).await
     } else {
         None
     };
 
     let result = match range_info {
         Some(total_len) if total_len >= range_threshold => {
-            download_parallel_ranged(
-                client,
-                app,
-                &item.fetch_url,
-                &tmp_path,
-                total_len,
-                opts.chunks,
-                item.hash.as_deref(),
-                opts.skip_hash,
-                mp,
-                cancel,
-            )
-            .await
+            download_parallel_ranged(ctx, app, item, &tmp_path, total_len).await
         }
-        _ => {
-            download_single_pass_streaming(
-                client,
-                app,
-                &item.fetch_url,
-                &tmp_path,
-                item.hash.as_deref(),
-                opts.skip_hash,
-                mp,
-                cancel,
-            )
-            .await
-        }
+        _ => download_single_pass_streaming(ctx, app, item, &tmp_path).await,
     };
 
     match result {
         Ok(()) => {
-            if opts.no_cache {
+            if ctx.opts.no_cache {
                 // Keep temp file as download artifact; caller can clean or extract directly
                 Ok(tmp_path)
             } else {
@@ -289,18 +267,15 @@ async fn probe_range_support(client: &reqwest::Client, url: &str) -> Option<u64>
 
 /// Single-connection streaming download with **single-pass inline hashing**:
 /// computes SHA256/SHA512/SHA1/MD5 on-the-fly as chunks arrive, avoiding a second disk read pass!
-#[allow(clippy::too_many_arguments)]
 async fn download_single_pass_streaming(
-    client: &reqwest::Client,
+    ctx: &DownloadContext<'_>,
     app: &str,
-    url: &str,
+    item: &DownloadItem,
     dest: &Path,
-    expected_hash: Option<&str>,
-    skip_hash: bool,
-    mp: &MultiProgress,
-    cancel: CancellationToken,
 ) -> Result<()> {
-    let resp = client
+    let url = &item.fetch_url;
+    let resp = ctx
+        .client
         .get(url)
         .send()
         .await
@@ -318,16 +293,16 @@ async fn download_single_pass_streaming(
 
     let total = resp.content_length().unwrap_or(0);
     let pb = if total > 0 {
-        let b = mp.add(ProgressBar::new(total));
+        let b = ctx.mp.add(ProgressBar::new(total));
         b.set_style(ui::download_bar_style());
         b.set_prefix(app.to_string());
         b
     } else {
-        ui::make_spinner(mp, app, "downloading...")
+        ui::make_spinner(ctx.mp, app, "downloading...")
     };
 
-    let mut hasher = if !skip_hash {
-        expected_hash.map(|h| {
+    let mut hasher = if !ctx.opts.skip_hash {
+        item.hash.as_deref().map(|h| {
             let (algo, exp) = parse_expected_hash(h);
             (StreamHasher::new(algo), exp)
         })
@@ -342,7 +317,7 @@ async fn download_single_pass_streaming(
 
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = tokio::select! {
-        _ = cancel.cancelled() => {
+        _ = ctx.cancel.cancelled() => {
             pb.finish_and_clear();
             return Err(HayakuError::Cancelled);
         }
@@ -383,20 +358,15 @@ async fn download_single_pass_streaming(
 }
 
 /// Parallel multi-connection HTTP Range download (built-in aria2-like acceleration).
-#[allow(clippy::too_many_arguments)]
 async fn download_parallel_ranged(
-    client: &reqwest::Client,
+    ctx: &DownloadContext<'_>,
     app: &str,
-    url: &str,
+    item: &DownloadItem,
     dest: &Path,
     total_len: u64,
-    chunks: usize,
-    expected_hash: Option<&str>,
-    skip_hash: bool,
-    mp: &MultiProgress,
-    cancel: CancellationToken,
 ) -> Result<()> {
-    let chunk_count = chunks.clamp(2, 16) as u64;
+    let url = &item.fetch_url;
+    let chunk_count = ctx.opts.chunks.clamp(2, 16) as u64;
     let chunk_size = total_len.div_ceil(chunk_count);
 
     // Pre-allocate destination file so parallel offset writes are lock-free
@@ -411,7 +381,7 @@ async fn download_parallel_ranged(
             .map_err(|e| HayakuError::io_path(dest, e))?;
     }
 
-    let pb = mp.add(ProgressBar::new(total_len));
+    let pb = ctx.mp.add(ProgressBar::new(total_len));
     pb.set_style(ui::download_bar_style());
     pb.set_prefix(app.to_string());
 
@@ -430,11 +400,11 @@ async fn download_parallel_ranged(
         }
         let end = ((i + 1) * chunk_size - 1).min(total_len - 1);
 
-        let client_c = client.clone();
+        let client_c = ctx.client.clone();
         let url_c = url.to_string();
         let file_c = Arc::clone(&shared_file);
         let pb_c = pb.clone();
-        let cancel_c = cancel.clone();
+        let cancel_c = ctx.cancel.clone();
 
         handles.push(tokio::spawn(async move {
             download_range_slice(&client_c, &url_c, file_c, start, end, pb_c, cancel_c).await
@@ -445,12 +415,12 @@ async fn download_parallel_ranged(
         match h.await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                cancel.cancel();
+                ctx.cancel.cancel();
                 pb.finish_and_clear();
                 return Err(e);
             }
             Err(e) => {
-                cancel.cancel();
+                ctx.cancel.cancel();
                 pb.finish_and_clear();
                 return Err(HayakuError::Other(e.to_string()));
             }
@@ -461,7 +431,9 @@ async fn download_parallel_ranged(
     drop(shared_file);
     pb.finish_and_clear();
 
-    if !skip_hash && let Some(exp) = expected_hash {
+    if !ctx.opts.skip_hash
+        && let Some(exp) = item.hash.as_deref()
+    {
         let dest_c = dest.to_path_buf();
         let exp_c = exp.to_string();
         tokio::task::spawn_blocking(move || verify_file_hash(&dest_c, &exp_c))
@@ -579,6 +551,3 @@ pub fn sha256_bytes(data: &[u8]) -> String {
     h.update(data);
     hex::encode(h.finalize())
 }
-
-#[allow(dead_code)]
-fn _assert_write_trait<W: Write>() {}

@@ -99,7 +99,10 @@ fn test_cat_and_info() {
   "homepage": "https://example.com/demo",
   "license": "MIT",
   "bin": "demo.exe",
-  "notes": "Welcome to demo!"
+  "notes": [
+    "Welcome to $app $version!",
+    "reg import \"$dir\\install-context.reg\""
+  ]
 }"#;
     env.write_manifest("main", "demo", manifest_json);
 
@@ -117,6 +120,15 @@ fn test_cat_and_info() {
     assert_eq!(info["bucket"], "main");
     assert_eq!(info["license"], "MIT");
     assert_eq!(info["binaries"][0], "demo");
+    assert_eq!(info["notes"][0], "Welcome to demo 1.2.3!");
+    let expected_dir = env.root.join("apps/demo/current");
+    assert_eq!(
+        info["notes"][1],
+        format!(
+            r#"reg import "{}\install-context.reg""#,
+            expected_dir.display()
+        )
+    );
 }
 
 #[test]

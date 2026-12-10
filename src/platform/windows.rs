@@ -78,26 +78,28 @@ pub fn remove_link(link: &Path) -> Result<()> {
         let _ = junction::delete(link);
         if let Ok(m) = fs::symlink_metadata(link)
             && !is_link(link)
-            && m.permissions().readonly()
         {
-            let mut perms = m.permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(link, perms);
+            clear_readonly_attr(link, &m);
         }
 
         fs::remove_dir(link).map_err(|e| HayakuError::io_path(link, e))?;
     } else {
         // 仅对非符号链接的普通文件/硬链接清除只读属性，再删除
-        if !meta.file_type().is_symlink() && meta.permissions().readonly() {
-            let mut perms = meta.permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(link, perms);
+        if !meta.file_type().is_symlink() {
+            clear_readonly_attr(link, &meta);
         }
         fs::remove_file(link).map_err(|e| HayakuError::io_path(link, e))?;
     }
     Ok(())
+}
+
+fn clear_readonly_attr(path: &Path, meta: &fs::Metadata) {
+    let mut perms = meta.permissions();
+    if perms.readonly() {
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(path, perms);
+    }
 }
 
 pub fn read_link_target(link: &Path) -> Result<PathBuf> {
@@ -145,14 +147,7 @@ pub fn create_shim(
             return Ok(());
         }
         "cmd" | "bat" => {
-            let shim_cmd = shims_dir.join(format!("{alias}.cmd"));
-            let content = if args_str.is_empty() {
-                format!("@\"{target_str}\" %*\r\n")
-            } else {
-                format!("@\"{target_str}\" {args_str} %*\r\n")
-            };
-            fs::write(&shim_cmd, content).map_err(|e| HayakuError::io_path(&shim_cmd, e))?;
-            return Ok(());
+            return write_cmd_shim(shims_dir, alias, &target_str, &args_str);
         }
         _ => {}
     }
@@ -176,16 +171,20 @@ pub fn create_shim(
         let shim_exe = shims_dir.join(format!("{alias}.exe"));
         fs::copy(template, &shim_exe).map_err(|e| HayakuError::io_path(&shim_exe, e))?;
     } else {
-        let shim_cmd = shims_dir.join(format!("{alias}.cmd"));
-        let cmd_content = if args_str.is_empty() {
-            format!("@\"{target_str}\" %*\r\n")
-        } else {
-            format!("@\"{target_str}\" {args_str} %*\r\n")
-        };
-        fs::write(&shim_cmd, cmd_content).map_err(|e| HayakuError::io_path(&shim_cmd, e))?;
+        write_cmd_shim(shims_dir, alias, &target_str, &args_str)?;
     }
 
     Ok(())
+}
+
+fn write_cmd_shim(shims_dir: &Path, alias: &str, target_str: &str, args_str: &str) -> Result<()> {
+    let shim_cmd = shims_dir.join(format!("{alias}.cmd"));
+    let content = if args_str.is_empty() {
+        format!("@\"{target_str}\" %*\r\n")
+    } else {
+        format!("@\"{target_str}\" {args_str} %*\r\n")
+    };
+    fs::write(&shim_cmd, content).map_err(|e| HayakuError::io_path(&shim_cmd, e))
 }
 
 pub fn remove_shim(shims_dir: &Path, alias: &str) -> Result<()> {
@@ -294,17 +293,17 @@ impl EnvBatchImpl {
             }
         }
 
+        for k in self.remove_vars {
+            if env_key.delete_value(&k).is_ok() {
+                changed = true;
+            }
+        }
+
         for (k, v) in self.set_vars {
             env_key
                 .set_value(&k, &v)
                 .map_err(|e| HayakuError::Platform(format!("failed to set env {k}: {e}")))?;
             changed = true;
-        }
-
-        for k in self.remove_vars {
-            if env_key.delete_value(&k).is_ok() {
-                changed = true;
-            }
         }
 
         if changed {
@@ -354,8 +353,11 @@ pub async fn run_lifecycle_scripts(
         return Ok(());
     };
 
-    let buckets_dir = ctx.scoop_dir.join("buckets");
-    let cache_dir = ctx.scoop_dir.join("cache");
+    let manifest_path_str = ctx
+        .manifest_path
+        .as_deref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
 
     // 注入 Scoop 标准变量 + 高频轻量辅助函数（保持默认 ErrorActionPreference=Continue 以兼容现有清单）
     let prelude = format!(
@@ -368,12 +370,12 @@ $dir = '{dir}'
 $original_dir = '{orig_dir}'
 $persist_dir = '{persist_dir}'
 $scoopdir = '{scoop_dir}'
+$globaldir = '{global_dir}'
 $bucketsdir = '{buckets_dir}'
 $cachedir = '{cache_dir}'
 $manifest = $null
-foreach ($mf in @('scoop-manifest.json', 'manifest.json')) {{
-    $mfp = Join-Path $dir $mf
-    if (Test-Path -LiteralPath $mfp) {{
+foreach ($mfp in @('{manifest_path}', (Join-Path $dir 'scoop-manifest.json'), (Join-Path $dir 'manifest.json'))) {{
+    if ($mfp -and (Test-Path -LiteralPath $mfp)) {{
         try {{ $manifest = Get-Content -LiteralPath $mfp -Raw -Encoding UTF8 | ConvertFrom-Json }} catch {{}}
         break
     }}
@@ -384,8 +386,8 @@ function warn($msg) {{ Write-Host "WARN  $msg" -ForegroundColor Yellow }}
 function error($msg) {{ Write-Host "ERROR $msg" -ForegroundColor Red }}
 function success($msg) {{ Write-Host $msg -ForegroundColor Green }}
 function bucketsdir() {{ return $bucketsdir }}
-function appdir($name, $g) {{ return (Join-Path (Join-Path $scoopdir 'apps') $name) }}
-function persistdir($name, $g) {{ return (Join-Path (Join-Path $scoopdir 'persist') $name) }}
+function appdir($name, $g) {{ $base = if ($g) {{ $globaldir }} else {{ $scoopdir }}; return (Join-Path (Join-Path $base 'apps') $name) }}
+function persistdir($name, $g) {{ $base = if ($g) {{ $globaldir }} else {{ $scoopdir }}; return (Join-Path (Join-Path $base 'persist') $name) }}
 function is_admin() {{
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $p = New-Object Security.Principal.WindowsPrincipal($id)
@@ -401,25 +403,32 @@ function is_admin() {{
         orig_dir = ps_escape(&ctx.original_dir.to_string_lossy()),
         persist_dir = ps_escape(&ctx.persist_dir.to_string_lossy()),
         scoop_dir = ps_escape(&ctx.scoop_dir.to_string_lossy()),
-        buckets_dir = ps_escape(&buckets_dir.to_string_lossy()),
-        cache_dir = ps_escape(&cache_dir.to_string_lossy()),
+        global_dir = ps_escape(&ctx.global_dir.to_string_lossy()),
+        buckets_dir = ps_escape(&ctx.buckets_dir.to_string_lossy()),
+        cache_dir = ps_escape(&ctx.cache_dir.to_string_lossy()),
+        manifest_path = ps_escape(&manifest_path_str),
     );
 
     // 显式写入 UTF-8 BOM，避免 Windows PowerShell 5.1 按系统 ANSI 编码读取导致中文路径乱码
     let body = format!("\u{feff}{prelude}\n{}\n", scripts.join("\n"));
 
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let script_path = std::env::temp_dir().join(format!("hk-{phase}-{pid}-{nanos}.ps1"));
+    let script_path = std::env::temp_dir().join(format!(
+        "hk-{phase}-{}.ps1",
+        crate::core::fs_ops::unique_temp_suffix()
+    ));
     fs::write(&script_path, body.as_bytes()).map_err(|e| HayakuError::io_path(&script_path, e))?;
     let _guard = TempScriptGuard(script_path.clone());
 
     // 修复 post_uninstall 时 ctx.dir 已被删除导致 current_dir 报错的 Bug
+    let scope_base = if ctx.global {
+        ctx.global_dir.as_path()
+    } else {
+        ctx.scoop_dir.as_path()
+    };
     let work_dir = if ctx.dir.is_dir() {
         ctx.dir.as_path()
+    } else if scope_base.is_dir() {
+        scope_base
     } else if ctx.scoop_dir.is_dir() {
         ctx.scoop_dir.as_path()
     } else {

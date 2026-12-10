@@ -1,4 +1,3 @@
-use chrono::{DateTime, Local};
 use serde::Serialize;
 use std::io::{self, BufWriter, Write};
 use tokio::process::Command;
@@ -41,15 +40,9 @@ async fn run_list(paths: &ScoopPaths, json: bool) -> Result<()> {
             .buckets
             .iter()
             .map(|b| {
-                let updated = b
-                    .last_updated_unix
-                    .as_ref()
-                    .and_then(|ts| DateTime::from_timestamp(ts.to_native(), 0))
-                    .map(|dt| {
-                        let local: DateTime<Local> = dt.with_timezone(&Local);
-                        local.format("%Y-%m-%d %H:%M:%S").to_string()
-                    })
-                    .unwrap_or_default();
+                let updated = ui::format_local_timestamp(
+                    b.last_updated_unix.as_ref().map(|ts| ts.to_native()),
+                );
                 BucketListEntry {
                     name: b.name.as_str().to_string(),
                     source: b

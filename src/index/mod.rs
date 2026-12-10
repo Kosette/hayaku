@@ -155,8 +155,7 @@ pub fn scan_bucket_parallel(
         .into_par_iter()
         .filter_map(|(app_name, path)| {
             let bytes = fs::read(&path).ok()?;
-            // Skip UTF-8 BOM if present
-            let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            let slice = crate::core::fs_ops::strip_utf8_bom_bytes(&bytes);
             let parsed: IndexManifest = serde_json::from_slice(slice).ok()?;
             let bins = parsed.collect_bin_names();
             Some(IndexedApp {

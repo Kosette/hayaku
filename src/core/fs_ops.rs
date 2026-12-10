@@ -64,17 +64,11 @@ pub fn atomic_remove_dir_parallel(path: &Path) -> Result<()> {
         return platform::remove_link(path);
     }
 
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("target");
-    let trash_path = path.with_file_name(format!(".{file_name}.removing.{pid}.{nanos}"));
+    let trash_path = path.with_file_name(format!(".{file_name}.removing.{}", unique_temp_suffix()));
 
     match fs::rename(path, &trash_path) {
         Ok(()) => remove_dir_parallel_safe(&trash_path),
@@ -84,6 +78,48 @@ pub fn atomic_remove_dir_parallel(path: &Path) -> Result<()> {
             path
         ))),
         Err(_) => remove_dir_parallel_safe(path),
+    }
+}
+
+/// Generate a collision-free suffix (`<pid>.<seq>.<nanos>`) for temporary files/directories.
+pub fn unique_temp_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let pid = std::process::id();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    format!("{pid}.{seq}.{nanos}")
+}
+
+/// Strip an optional UTF-8 BOM (`\u{feff}`) from a string slice.
+#[inline]
+pub fn strip_utf8_bom_str(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
+/// Strip an optional UTF-8 BOM (`EF BB BF`) from a byte slice.
+#[inline]
+pub fn strip_utf8_bom_bytes(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+}
+
+/// Normalize Scoop manifest relative paths (`/` and `\`) to the host OS separator.
+#[inline]
+pub fn normalize_rel_path(rel: &str) -> String {
+    rel.replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR)
+}
+
+/// Resolve a Scoop `env_add_path` entry relative to `current_dir`.
+pub fn resolve_env_path(current_dir: &Path, rel: &str) -> PathBuf {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        current_dir.to_path_buf()
+    } else {
+        current_dir.join(normalize_rel_path(trimmed))
     }
 }
 

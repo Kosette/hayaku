@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-use super::BinEntry;
+use super::BinList;
 
 /// Minimal borrowed-friendly manifest representation for ultra-fast cold indexing & search.
 /// Skips `url`, `hash`, `autoupdate`, `checkver`, `shortcuts`, `notes`, etc.
@@ -11,7 +11,7 @@ pub struct IndexManifest {
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
-    pub bin: Option<BinField>,
+    pub bin: Option<BinList>,
     #[serde(default)]
     pub architecture: Option<PartialArchMap>,
 }
@@ -28,38 +28,21 @@ pub struct PartialArchMap {
 #[derive(Debug, Deserialize)]
 pub struct PartialArchSpec {
     #[serde(default)]
-    pub bin: Option<BinField>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub enum BinField {
-    Single(BinEntry),
-    Multiple(Vec<BinEntry>),
+    pub bin: Option<BinList>,
 }
 
 impl IndexManifest {
     /// Extract all shim/executable names referenced by this manifest across architectures.
     pub fn collect_bin_names(&self) -> Vec<String> {
         let mut names = Vec::new();
-        let mut push_field = |bf: &Option<BinField>| {
+        let mut push_field = |bf: &Option<BinList>| {
             if let Some(field) = bf {
-                match field {
-                    BinField::Single(e) => {
-                        if let Some(n) = e.display_name()
-                            && !names.iter().any(|x: &String| x.eq_ignore_ascii_case(&n))
-                        {
-                            names.push(n);
-                        }
-                    }
-                    BinField::Multiple(list) => {
-                        for e in list {
-                            if let Some(n) = e.display_name()
-                                && !names.iter().any(|x: &String| x.eq_ignore_ascii_case(&n))
-                            {
-                                names.push(n);
-                            }
-                        }
+                for spec in field.to_specs() {
+                    if !names
+                        .iter()
+                        .any(|x: &String| x.eq_ignore_ascii_case(&spec.alias))
+                    {
+                        names.push(spec.alias);
                     }
                 }
             }

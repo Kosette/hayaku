@@ -1,19 +1,16 @@
-use std::path::PathBuf;
-
 use crate::cli::UninstallArgs;
 use crate::config::ScoopPaths;
-use crate::core::fs_ops::atomic_remove_dir_parallel;
+use crate::core::fs_ops::{atomic_remove_dir_parallel, resolve_env_path};
 use crate::core::lock::AppLock;
 use crate::core::persist::unlink_persist_entries;
 use crate::core::shim::remove_app_shims;
 use crate::core::shortcut::remove_app_shortcuts;
 use crate::core::state::{
-    find_installed_app, list_app_versions, list_installed_apps, read_installed_app,
-    resolve_manifest_json,
+    find_installed_app, list_app_versions, list_installed_apps, read_app_depends,
+    read_installed_app, resolve_manifest_json,
 };
 use crate::error::{HayakuError, Result};
 use crate::manifest::Manifest;
-use crate::manifest::partial::VersionOnlyManifest;
 use crate::manifest::spec::AppSpec;
 use crate::platform::{self, EnvBatch, ScriptContext};
 use crate::ui;
@@ -26,7 +23,8 @@ pub async fn run(paths: &ScoopPaths, args: UninstallArgs) -> Result<()> {
             .map_err(|e| HayakuError::Other(e.to_string()))?
     };
 
-    let mut env_batch = EnvBatch::new(paths.base_dir(args.global), args.global);
+    let mut user_env_batch = EnvBatch::new(paths.base_dir(false), false);
+    let mut global_env_batch = EnvBatch::new(paths.base_dir(true), true);
 
     for raw in &args.apps {
         let spec = AppSpec::parse(raw)?;
@@ -74,7 +72,11 @@ pub async fn run(paths: &ScoopPaths, args: UninstallArgs) -> Result<()> {
             dir: inst.current_dir.clone(),
             original_dir: inst.current_dir.clone(),
             persist_dir: persist_app_dir.clone(),
-            scoop_dir: paths.base_dir(is_global).to_path_buf(),
+            scoop_dir: paths.root.clone(),
+            global_dir: paths.global_root.clone(),
+            buckets_dir: paths.buckets_dir(),
+            cache_dir: paths.cache.clone(),
+            manifest_path: manifest_path.is_file().then_some(manifest_path),
         };
 
         if let Some(ref res) = resolved {
@@ -83,18 +85,18 @@ pub async fn run(paths: &ScoopPaths, args: UninstallArgs) -> Result<()> {
                     .await?;
             }
 
-            // Remove shims
+            // Remove shims & shortcuts
             remove_app_shims(paths, &res.bins, is_global)?;
             remove_app_shortcuts(paths, &res.shortcuts, is_global)?;
 
-            // Queue batched PATH / env_set removals
+            // Queue batched PATH / env_set removals into the app's actual scope (user vs global)
+            let env_batch = if is_global {
+                &mut global_env_batch
+            } else {
+                &mut user_env_batch
+            };
             for rel in &res.env_add_path {
-                let p: PathBuf = if rel == "." {
-                    current_dir.clone()
-                } else {
-                    current_dir.join(rel.replace('\\', "/"))
-                };
-                env_batch.remove_path(&p);
+                env_batch.remove_path(&resolve_env_path(&current_dir, rel));
             }
             for k in res.env_set.keys() {
                 env_batch.remove_var(k);
@@ -140,7 +142,8 @@ pub async fn run(paths: &ScoopPaths, args: UninstallArgs) -> Result<()> {
         );
     }
 
-    env_batch.commit()?;
+    user_env_batch.commit()?;
+    global_env_batch.commit()?;
     Ok(())
 }
 
@@ -153,23 +156,13 @@ fn find_reverse_dependents(
         if app.name.eq_ignore_ascii_case(target) {
             continue;
         }
-        let manifest_path = resolve_manifest_json(&app.current_dir);
-        let Ok(bytes) = std::fs::read(&manifest_path) else {
-            continue;
-        };
-        let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-        let Ok(m) = serde_json::from_slice::<VersionOnlyManifest>(slice) else {
-            continue;
-        };
-        if let Some(dep_list) = m.depends {
-            let matches = dep_list.into_vec().into_iter().any(|d| {
-                AppSpec::parse(&d)
-                    .map(|s| s.name.eq_ignore_ascii_case(target))
-                    .unwrap_or(false)
-            });
-            if matches {
-                deps.push(app.name.clone());
-            }
+        let matches = read_app_depends(&app.current_dir).into_iter().any(|d| {
+            AppSpec::parse(&d)
+                .map(|s| s.name.eq_ignore_ascii_case(target))
+                .unwrap_or(false)
+        });
+        if matches {
+            deps.push(app.name.clone());
         }
     }
     deps

@@ -5,10 +5,9 @@ use std::io::{self, BufWriter, Write};
 
 use crate::cli::StatusArgs;
 use crate::config::ScoopPaths;
-use crate::core::state::{InstalledApp, list_installed_apps};
+use crate::core::state::{InstalledApp, list_installed_apps, read_app_depends};
 use crate::error::Result;
 use crate::index::load_or_build_index;
-use crate::manifest::partial::VersionOnlyManifest;
 use crate::manifest::spec::AppSpec;
 use crate::ui;
 
@@ -122,18 +121,7 @@ fn check_single_app(
 }
 
 fn find_missing_deps(app: &InstalledApp, installed_names: &HashSet<String>) -> Vec<String> {
-    let manifest_path = crate::core::state::resolve_manifest_json(&app.current_dir);
-    let Ok(bytes) = std::fs::read(&manifest_path) else {
-        return Vec::new();
-    };
-    let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-    let Ok(m) = serde_json::from_slice::<VersionOnlyManifest>(slice) else {
-        return Vec::new();
-    };
-    let Some(deps) = m.depends else {
-        return Vec::new();
-    };
-    deps.into_vec()
+    read_app_depends(&app.current_dir)
         .into_iter()
         .filter_map(|d| {
             let parsed = AppSpec::parse(&d).ok()?;

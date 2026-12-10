@@ -173,11 +173,11 @@ impl EnvBatchImpl {
                 state.path.push(add.clone());
             }
         }
-        for (k, v) in self.set_vars {
-            state.vars.insert(k, v);
-        }
         for k in self.remove_vars {
             state.vars.remove(&k);
+        }
+        for (k, v) in self.set_vars {
+            state.vars.insert(k, v);
         }
 
         let tmp = self.state_file.with_extension("json.tmp");

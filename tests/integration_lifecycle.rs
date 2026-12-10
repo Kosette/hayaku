@@ -33,7 +33,10 @@ async fn test_install_zip_extract_dir_shims_env_hooks_and_cache_hit() {
   "persist": "data",
   "pre_install": "echo pre",
   "post_install": "echo post",
-  "notes": "Run hello to test"
+  "notes": [
+    "Run hello $version from $dir",
+    "Persist at $persist_dir (keep $dir_other)"
+  ]
 }}"#,
         url = server.url("/hello-1.0.0.zip")
     );
@@ -53,6 +56,20 @@ async fn test_install_zip_extract_dir_shims_env_hooks_and_cache_hit() {
     let current = env.root.join("apps/hello/current");
     assert!(current.join("bin/hello.sh").is_file());
     assert!(!current.join("hello-1.0.0").exists());
+
+    // Verify notes variables expanded in install stdout
+    let install_stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        install_stdout.contains(&format!("Run hello 1.0.0 from {}", current.display())),
+        "expected expanded $dir in notes, got: {install_stdout}"
+    );
+    assert!(
+        install_stdout.contains(&format!(
+            "Persist at {} (keep $dir_other)",
+            env.root.join("persist/hello").display()
+        )),
+        "expected expanded $persist_dir without touching $dir_other, got: {install_stdout}"
+    );
 
     // Verify shim executes and passes configured args
     let shim_out = Command::new(env.root.join("shims/hello"))
@@ -262,11 +279,11 @@ async fn test_concurrent_bucket_update_and_app_upgrade() {
     let server = MockHttpServer::start(files).await;
 
     let m_v1 = format!(
-        r#"{{"version":"1.0.0","url":"{}","hash":"{v1_hash}","bin":[["tool.sh","mytool"]],"persist":"cfg"}}"#,
+        r#"{{"version":"1.0.0","url":"{}","hash":"{v1_hash}","bin":[["tool.sh","mytool"]],"persist":"cfg","env_set":{{"MYTOOL_HOME":"$dir","MYTOOL_OLD":"legacy"}}}}"#,
         server.url("/tool-1.0.zip")
     );
     let m_v2 = format!(
-        r#"{{"version":"2.0.0","url":"{}","hash":"{v2_hash}","bin":[["tool.sh","mytool"]],"persist":"cfg"}}"#,
+        r#"{{"version":"2.0.0","url":"{}","hash":"{v2_hash}","bin":[["tool.sh","mytool"]],"persist":"cfg","env_set":{{"MYTOOL_HOME":"$dir","MYTOOL_VER":"$version"}}}}"#,
         server.url("/tool-2.0.zip")
     );
 
@@ -329,8 +346,102 @@ async fn test_concurrent_bucket_update_and_app_upgrade() {
         "user-custom"
     );
 
+    // Regression: update must remove obsolete env_set keys AND preserve/update kept env_set keys
+    let sim_env_after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(env.root.join(".sim_env.json")).unwrap()).unwrap();
+    assert_eq!(
+        sim_env_after["vars"]["MYTOOL_HOME"].as_str(),
+        Some(env.root.join("apps/mytool/current").to_str().unwrap()),
+        "MYTOOL_HOME must remain set after update"
+    );
+    assert_eq!(sim_env_after["vars"]["MYTOOL_VER"].as_str(), Some("2.0.0"));
+    assert!(
+        sim_env_after["vars"].get("MYTOOL_OLD").is_none(),
+        "obsolete MYTOOL_OLD should be removed after update"
+    );
+
     // Verify `hk status` now reports everything ok
     let st = env.run_hk(&["status"]);
     assert!(st.status.success());
     assert!(String::from_utf8_lossy(&st.stdout).contains("Everything is ok!"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_uninstall_global_app_without_global_flag_cleans_global_env_and_shortcuts() {
+    let env = MockScoopEnv::new();
+
+    let (zip_bytes, zip_hash) = build_zip(&[("bin/gtool.sh", b"#!/bin/sh\necho global\n", 0o755)]);
+    let mut files = HashMap::new();
+    files.insert("/gtool.zip".to_string(), zip_bytes);
+    let server = MockHttpServer::start(files).await;
+
+    let manifest = format!(
+        r#"{{
+  "version": "1.0.0",
+  "url": "{url}",
+  "hash": "sha256:{zip_hash}",
+  "bin": [["bin/gtool.sh", "gtool"]],
+  "shortcuts": [["bin/gtool.sh", "Global Tool", "--dir $dir --ver $version"]],
+  "env_add_path": "bin",
+  "env_set": {{ "GTOOL_HOME": "$dir" }}
+}}"#,
+        url = server.url("/gtool.zip")
+    );
+    env.write_manifest("main", "gtool", &manifest);
+
+    // Install globally with -g
+    let out = env.run_hk(&["install", "-g", "gtool"]);
+    assert!(
+        out.status.success(),
+        "global install failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        env.global_root
+            .join("apps/gtool/current/bin/gtool.sh")
+            .is_file()
+    );
+    assert!(env.global_root.join("shims/gtool").is_file());
+
+    let lnk = env.global_root.join(".sim_shortcuts/Global Tool.lnk");
+    assert!(lnk.is_file(), "expected global shortcut to be created");
+    let lnk_body = fs::read_to_string(&lnk).unwrap();
+    assert!(
+        lnk_body.contains(&format!(
+            "args=--dir {} --ver 1.0.0",
+            env.global_root.join("apps/gtool/current").display()
+        )),
+        "expected expanded shortcut args, got: {lnk_body}"
+    );
+
+    let global_env_before: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(env.global_root.join(".sim_env_global.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(global_env_before["vars"]["GTOOL_HOME"].is_string());
+
+    // Uninstall WITHOUT passing -g (auto-discovers global app)
+    let out = env.run_hk(&["uninstall", "gtool"]);
+    assert!(
+        out.status.success(),
+        "uninstall without -g failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!env.global_root.join("apps/gtool").exists());
+    assert!(!env.global_root.join("shims/gtool").exists());
+    assert!(!lnk.exists(), "expected global shortcut to be removed");
+
+    // Regression: global PATH and env_set must be cleaned up even when -g was omitted on uninstall
+    let global_env_after: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(env.global_root.join(".sim_env_global.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        global_env_after["vars"].get("GTOOL_HOME").is_none(),
+        "GTOOL_HOME must be removed from global env"
+    );
+    assert!(
+        global_env_after["path"].as_array().unwrap().is_empty(),
+        "global PATH entry must be removed"
+    );
 }

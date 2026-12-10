@@ -10,9 +10,11 @@ use tokio_util::sync::CancellationToken;
 use crate::cli::InstallArgs;
 use crate::config::ScoopPaths;
 use crate::core::dag::{InstallPlan, PlannedApp, build_install_plan};
-use crate::core::download::{DownloadOptions, build_http_client, download_item};
+use crate::core::download::{DownloadContext, DownloadOptions, build_http_client, download_item};
 use crate::core::extract::extract_archive;
-use crate::core::fs_ops::{atomic_remove_dir_parallel, swap_current_link};
+use crate::core::fs_ops::{
+    atomic_remove_dir_parallel, resolve_env_path, swap_current_link, unique_temp_suffix,
+};
 use crate::core::lock::AppLock;
 use crate::core::persist::{link_persist_entries, unlink_persist_entries};
 use crate::core::shim::{create_app_shims, remove_app_shims};
@@ -21,8 +23,8 @@ use crate::core::state::{
     InstallInfo, read_installed_app, resolve_manifest_json, write_install_info,
 };
 use crate::error::{HayakuError, Result};
-use crate::manifest::Manifest;
 use crate::manifest::spec::AppSpec;
+use crate::manifest::{Manifest, ScoopVarContext};
 use crate::platform::{self, EnvBatch, ScriptContext};
 use crate::ui;
 
@@ -258,10 +260,14 @@ async fn install_single_node(
                 let dl_opts_c = dl_opts.clone();
                 let cancel_c = cancel.clone();
                 async move {
-                    let p = download_item(
-                        client, &paths_c, &app_c, &ver_c, item, &dl_opts_c, mp, cancel_c,
-                    )
-                    .await?;
+                    let dl_ctx = DownloadContext {
+                        client,
+                        paths: &paths_c,
+                        opts: &dl_opts_c,
+                        mp,
+                        cancel: cancel_c,
+                    };
+                    let p = download_item(&dl_ctx, &app_c, &ver_c, item).await?;
                     Ok::<(PathBuf, usize), HayakuError>((p, idx))
                 }
             });
@@ -305,12 +311,11 @@ async fn install_single_node(
 
     let app_dir = paths.app_dir(&node.name, opts.global);
     let version_dir = paths.app_version_dir(&node.name, &node.resolved.version, opts.global);
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let staging_dir = app_dir.join(format!(".staging.{}.{pid}.{nanos}", node.resolved.version));
+    let staging_dir = app_dir.join(format!(
+        ".staging.{}.{}",
+        node.resolved.version,
+        unique_temp_suffix()
+    ));
 
     let staging_clone = staging_dir.clone();
     let dl_items = node.resolved.downloads.clone();
@@ -346,11 +351,12 @@ async fn install_single_node(
     // STAGE 3: Atomic directory placement, persist linking, current swap, shims & hooks
     sp.set_message("linking & configuring...");
 
-    // If updating from an older version, clean up previous shims & env entries
-    let old_manifest = existing
-        .as_ref()
-        .and_then(|inst| Manifest::from_file(&resolve_manifest_json(&inst.current_dir)).ok())
-        .map(|m| m.resolve_for_arch(&node.resolved.architecture));
+    // If updating from an older version, clean up previous shims, shortcuts & env entries using its original arch
+    let old_manifest = existing.as_ref().and_then(|inst| {
+        Manifest::from_file(&resolve_manifest_json(&inst.current_dir))
+            .ok()
+            .map(|m| m.resolve_for_arch(&inst.architecture))
+    });
 
     if let Some(ref old_m) = old_manifest {
         let _ = remove_app_shims(paths, &old_m.bins, opts.global);
@@ -358,12 +364,9 @@ async fn install_single_node(
         let mut pending = env_changes.lock().unwrap();
         let current_dir = paths.app_current_dir(&node.name, opts.global);
         for rel in &old_m.env_add_path {
-            let p = if rel == "." {
-                current_dir.clone()
-            } else {
-                current_dir.join(rel.replace('\\', "/"))
-            };
-            pending.remove_paths.push(p);
+            pending
+                .remove_paths
+                .push(resolve_env_path(&current_dir, rel));
         }
         for k in old_m.env_set.keys() {
             pending.remove_vars.push(k.clone());
@@ -374,12 +377,22 @@ async fn install_single_node(
     if version_dir.exists() {
         let _ = unlink_persist_entries(&version_dir, &node.resolved.persist);
         let vd_clone = version_dir.clone();
-        tokio::task::spawn_blocking(move || atomic_remove_dir_parallel(&vd_clone))
+        let rm_res = tokio::task::spawn_blocking(move || atomic_remove_dir_parallel(&vd_clone))
             .await
-            .map_err(|e| HayakuError::Other(e.to_string()))??;
+            .map_err(|e| HayakuError::Other(e.to_string()))
+            .and_then(|r| r);
+        if let Err(e) = rm_res {
+            sp.finish_and_clear();
+            let _ = atomic_remove_dir_parallel(&staging_dir);
+            return Err(e);
+        }
     }
 
-    fs::rename(&staging_dir, &version_dir).map_err(|e| HayakuError::io_path(&version_dir, e))?;
+    if let Err(e) = fs::rename(&staging_dir, &version_dir) {
+        sp.finish_and_clear();
+        let _ = atomic_remove_dir_parallel(&staging_dir);
+        return Err(HayakuError::io_path(&version_dir, e));
+    }
 
     let persist_app_dir = paths.app_persist_dir(&node.name, opts.global);
     let current_dir = paths.app_current_dir(&node.name, opts.global);
@@ -393,7 +406,11 @@ async fn install_single_node(
         dir: version_dir.clone(),
         original_dir: version_dir.clone(),
         persist_dir: persist_app_dir.clone(),
-        scoop_dir: paths.base_dir(opts.global).to_path_buf(),
+        scoop_dir: paths.root.clone(),
+        global_dir: paths.global_root.clone(),
+        buckets_dir: paths.buckets_dir(),
+        cache_dir: paths.cache.clone(),
+        manifest_path: Some(node.manifest_path.clone()),
     };
 
     if !opts.no_scripts && !node.resolved.pre_install.is_empty() {
@@ -424,26 +441,28 @@ async fn install_single_node(
     // Atomically switch `current` junction/symlink
     swap_current_link(&app_dir, &version_dir)?;
 
-    // Create shims pointing through `current/`
+    // Create shims and shortcuts pointing through `current/`
     create_app_shims(paths, &node.name, &node.resolved.bins, opts.global)?;
-    create_app_shortcuts(paths, &node.name, &node.resolved.shortcuts, opts.global)?;
+    create_app_shortcuts(
+        paths,
+        &node.name,
+        &node.resolved.version,
+        &node.resolved.shortcuts,
+        opts.global,
+    )?;
+
+    let var_ctx =
+        ScoopVarContext::from_paths(paths, &node.name, &node.resolved.version, opts.global);
+    let expanded_notes = var_ctx.expand_lines(&node.resolved.notes);
 
     // Queue batched PATH / env_set updates
     if !node.resolved.env_add_path.is_empty() || !node.resolved.env_set.is_empty() {
         let mut pending = env_changes.lock().unwrap();
         for rel in &node.resolved.env_add_path {
-            let p = if rel == "." {
-                current_dir.clone()
-            } else {
-                current_dir.join(rel.replace('\\', "/"))
-            };
-            pending.add_paths.push(p);
+            pending.add_paths.push(resolve_env_path(&current_dir, rel));
         }
         for (k, v) in &node.resolved.env_set {
-            let expanded = v
-                .replace("$dir", &current_dir.to_string_lossy())
-                .replace("$persist_dir", &persist_app_dir.to_string_lossy());
-            pending.set_vars.push((k.clone(), expanded));
+            pending.set_vars.push((k.clone(), var_ctx.expand_str(v)));
         }
     }
 
@@ -469,5 +488,5 @@ async fn install_single_node(
         mp.println(ui::style_green(&msg)).ok();
     }
 
-    Ok(Some((node.name, node.resolved.notes)))
+    Ok(Some((node.name, expanded_notes)))
 }

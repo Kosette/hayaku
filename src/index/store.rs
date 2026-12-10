@@ -79,12 +79,10 @@ pub fn save_index_atomic(path: &Path, index: &BucketIndex) -> Option<IndexBuffer
         let _ = fs::create_dir_all(parent);
     }
 
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let tmp_path = path.with_extension(format!("bin.{pid}.{nanos}.tmp"));
+    let tmp_path = path.with_extension(format!(
+        "bin.{}.tmp",
+        crate::core::fs_ops::unique_temp_suffix()
+    ));
 
     if let Ok(mut f) = File::create(&tmp_path) {
         if f.write_all(MAGIC_HEADER).is_ok() && f.write_all(&bytes).is_ok() && f.flush().is_ok() {

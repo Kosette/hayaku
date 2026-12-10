@@ -1,4 +1,6 @@
 use futures_util::stream::{self, StreamExt};
+use indicatif::MultiProgress;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -138,25 +140,18 @@ pub async fn run(paths: &ScoopPaths, args: UpdateArgs, cancel: CancellationToken
         return Ok(());
     }
 
-    // Group by (global, arch) and execute each batch through the concurrent DAG pipeline
-    let mut user_specs = Vec::new();
-    let mut global_specs = Vec::new();
-    let default_arch = platform::default_arch().to_string();
-
-    for (spec, is_global, _arch) in target_specs {
-        if is_global {
-            global_specs.push(spec);
-        } else {
-            user_specs.push(spec);
-        }
+    // Group by (global, arch) so 32bit/arm64 installs keep their original architecture on update
+    let mut grouped: BTreeMap<(bool, String), Vec<AppSpec>> = BTreeMap::new();
+    for (spec, is_global, arch) in target_specs {
+        grouped.entry((is_global, arch)).or_default().push(spec);
     }
 
-    for (is_global, specs) in [(false, user_specs), (true, global_specs)] {
+    for ((is_global, arch), specs) in grouped {
         if specs.is_empty() {
             continue;
         }
         paths.ensure_base_dirs(is_global)?;
-        let plan = build_install_plan(paths, &specs, &default_arch, args.independent)?;
+        let plan = build_install_plan(paths, &specs, &arch, args.independent)?;
         let opts = PipelineOptions {
             global: is_global,
             force: true,
@@ -250,7 +245,7 @@ async fn update_all_buckets_concurrent(
 async fn sync_single_bucket(
     name: String,
     bdir: std::path::PathBuf,
-    mp: Arc<ui::MultiProgressRef>,
+    mp: Arc<MultiProgress>,
     cancel: CancellationToken,
 ) -> BucketSyncOutcome {
     if !bdir.join(".git").exists() {

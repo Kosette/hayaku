@@ -126,10 +126,7 @@ fn inspect_app_dir(name: &str, app_dir: &Path, global: bool) -> Option<Installed
     let install_json_path = resolve_install_json(&active_dir);
     let info: InstallInfo = fs::read_to_string(&install_json_path)
         .ok()
-        .and_then(|s| {
-            let clean = s.strip_prefix('\u{feff}').unwrap_or(&s);
-            serde_json::from_str(clean).ok()
-        })
+        .and_then(|s| serde_json::from_str(crate::core::fs_ops::strip_utf8_bom_str(&s)).ok())
         .unwrap_or_default();
 
     let updated_unix = fs::metadata(&active_dir)
@@ -162,9 +159,22 @@ fn inspect_app_dir(name: &str, app_dir: &Path, global: bool) -> Option<Installed
 
 fn read_manifest_version(manifest_path: &Path) -> Option<String> {
     let bytes = fs::read(manifest_path).ok()?;
-    let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let slice = crate::core::fs_ops::strip_utf8_bom_bytes(&bytes);
     let parsed: VersionOnlyManifest = serde_json::from_slice(slice).ok()?;
     (!parsed.version.is_empty()).then_some(parsed.version)
+}
+
+/// Read declared `depends` list from an installed app's manifest (supports both `scoop-manifest.json` and `manifest.json`).
+pub fn read_app_depends(current_dir: &Path) -> Vec<String> {
+    let manifest_path = resolve_manifest_json(current_dir);
+    let Ok(bytes) = fs::read(&manifest_path) else {
+        return Vec::new();
+    };
+    let slice = crate::core::fs_ops::strip_utf8_bom_bytes(&bytes);
+    let Ok(parsed) = serde_json::from_slice::<VersionOnlyManifest>(slice) else {
+        return Vec::new();
+    };
+    parsed.depends.map(|d| d.into_vec()).unwrap_or_default()
 }
 
 pub fn write_install_info(dir: &Path, info: &InstallInfo) -> Result<()> {

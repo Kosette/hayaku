@@ -5,8 +5,8 @@ use crate::cli::InfoArgs;
 use crate::config::ScoopPaths;
 use crate::core::state::find_installed_app;
 use crate::error::Result;
-use crate::manifest::Manifest;
 use crate::manifest::spec::{AppSpec, resolve_manifest};
+use crate::manifest::{Manifest, ScoopVarContext};
 use crate::platform;
 use crate::ui;
 
@@ -33,6 +33,13 @@ pub async fn run(paths: &ScoopPaths, args: InfoArgs) -> Result<()> {
     let resolved = manifest.resolve_for_arch(platform::default_arch());
     let installed = find_installed_app(paths, &loc.app);
 
+    let var_ctx = match &installed {
+        Some(inst) => ScoopVarContext::from_paths(paths, &loc.app, &inst.version, inst.global)
+            .with_dir(inst.current_dir.clone()),
+        None => ScoopVarContext::from_paths(paths, &loc.app, &resolved.version, false),
+    };
+    let expanded_notes = var_ctx.expand_lines(&resolved.notes);
+
     let report = InfoReport {
         name: loc.app.clone(),
         description: resolved.description.clone(),
@@ -53,7 +60,7 @@ pub async fn run(paths: &ScoopPaths, args: InfoArgs) -> Result<()> {
             .map(|i| i.current_dir.display().to_string()),
         binaries: resolved.bins.iter().map(|b| b.alias.clone()).collect(),
         dependencies: resolved.depends.clone(),
-        notes: resolved.notes.clone(),
+        notes: expanded_notes,
         manifest_path: loc.path.display().to_string(),
     };
 
