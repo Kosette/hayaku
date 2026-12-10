@@ -1,0 +1,125 @@
+use std::path::{Path, PathBuf};
+
+use crate::error::Result;
+
+#[cfg(not(windows))]
+mod unix_sim;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(not(windows))]
+use unix_sim as imp;
+#[cfg(windows)]
+use windows as imp;
+
+/// Execution context passed to manifest lifecycle scripts.
+#[derive(Debug, Clone)]
+pub struct ScriptContext {
+    pub app: String,
+    pub version: String,
+    pub bucket: Option<String>,
+    pub architecture: String,
+    pub global: bool,
+    pub dir: PathBuf,
+    pub original_dir: PathBuf,
+    pub persist_dir: PathBuf,
+    pub scoop_dir: PathBuf,
+}
+
+/// Detect the default Scoop architecture string for the current host.
+pub fn default_arch() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else if cfg!(target_pointer_width = "64") {
+        "64bit"
+    } else {
+        "32bit"
+    }
+}
+
+/// Create a directory junction (Windows) or symlink (Unix).
+pub fn create_dir_link(link: &Path, target: &Path) -> Result<()> {
+    imp::create_dir_link(link, target)
+}
+
+/// Create a file symlink / hardlink (Windows) or symlink (Unix).
+pub fn create_file_link(link: &Path, target: &Path) -> Result<()> {
+    imp::create_file_link(link, target)
+}
+
+/// Return true if `path` is a symlink or Windows reparse point (junction).
+/// Never follows links.
+pub fn is_link(path: &Path) -> bool {
+    imp::is_link(path)
+}
+
+/// Safely unlink a directory junction or symlink WITHOUT deleting or traversing its target.
+pub fn remove_link(link: &Path) -> Result<()> {
+    imp::remove_link(link)
+}
+
+/// Read the target of a directory junction or symlink.
+pub fn read_link_target(link: &Path) -> Result<PathBuf> {
+    imp::read_link_target(link)
+}
+
+/// Create a Scoop-compatible shim for `target` under `shims_dir`.
+pub fn create_shim(
+    shims_dir: &Path,
+    scoop_root: &Path,
+    target: &Path,
+    alias: &str,
+    args: &[String],
+) -> Result<()> {
+    imp::create_shim(shims_dir, scoop_root, target, alias, args)
+}
+
+/// Remove all shim files associated with `alias`.
+pub fn remove_shim(shims_dir: &Path, alias: &str) -> Result<()> {
+    imp::remove_shim(shims_dir, alias)
+}
+
+/// Batched environment & PATH updater (commits once and broadcasts WM_SETTINGCHANGE once on Windows).
+pub struct EnvBatch {
+    inner: imp::EnvBatchImpl,
+}
+
+impl EnvBatch {
+    pub fn new(scoop_root: &Path, global: bool) -> Self {
+        Self {
+            inner: imp::EnvBatchImpl::new(scoop_root, global),
+        }
+    }
+
+    pub fn add_path(&mut self, path: &Path) {
+        self.inner.add_path(path);
+    }
+
+    pub fn remove_path(&mut self, path: &Path) {
+        self.inner.remove_path(path);
+    }
+
+    pub fn set_var(&mut self, key: &str, value: &str) {
+        self.inner.set_var(key, value);
+    }
+
+    pub fn remove_var(&mut self, key: &str) {
+        self.inner.remove_var(key);
+    }
+
+    pub fn commit(self) -> Result<()> {
+        self.inner.commit()
+    }
+}
+
+/// Run manifest PowerShell lifecycle scripts (`pre_install`, `post_install`, etc.).
+pub async fn run_lifecycle_scripts(
+    phase: &str,
+    scripts: &[String],
+    ctx: &ScriptContext,
+) -> Result<()> {
+    if scripts.is_empty() {
+        return Ok(());
+    }
+    imp::run_lifecycle_scripts(phase, scripts, ctx).await
+}

@@ -1,0 +1,326 @@
+use futures_util::stream::{self, StreamExt};
+use std::sync::Arc;
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+use crate::cli::UpdateArgs;
+use crate::commands::install::{PipelineOptions, execute_plan};
+use crate::commands::status::compute_status;
+use crate::config::ScoopPaths;
+use crate::core::dag::build_install_plan;
+use crate::core::state::{find_installed_app, read_installed_app};
+use crate::error::{HayakuError, Result};
+use crate::index::refresh_index;
+use crate::manifest::spec::AppSpec;
+use crate::platform;
+use crate::ui;
+
+#[derive(Debug)]
+struct BucketSyncOutcome {
+    name: String,
+    changed: bool,
+    err: Option<String>,
+}
+
+pub async fn run(paths: &ScoopPaths, args: UpdateArgs, cancel: CancellationToken) -> Result<()> {
+    // Phase 1: Concurrent bucket git updates (unless --no-buckets)
+    if !args.no_buckets {
+        update_all_buckets_concurrent(paths, args.quiet, cancel.clone()).await?;
+    }
+
+    let update_all = args.all || args.apps.iter().any(|a| a == "*");
+
+    // `hk update` with no app args updates buckets only (matching `scoop update`)
+    if !update_all && args.apps.is_empty() {
+        return Ok(());
+    }
+
+    // Phase 2: Determine outdated apps to upgrade
+    let target_specs: Vec<(AppSpec, bool, String)> = if update_all {
+        let paths_c = paths.clone();
+        let statuses = tokio::task::spawn_blocking(move || compute_status(&paths_c))
+            .await
+            .map_err(|e| HayakuError::Other(e.to_string()))?;
+
+        let mut list = Vec::new();
+        for st in statuses {
+            if args.global && !st.global {
+                continue;
+            }
+            if st.held && !args.force {
+                if !args.quiet {
+                    println!(
+                        "{}",
+                        ui::style_yellow(&format!("Skipping held package '{}'.", st.name))
+                    );
+                }
+                continue;
+            }
+            if st.outdated || (args.force && st.latest_version.is_some()) {
+                let spec_str = match &st.bucket {
+                    Some(b) => format!("{b}/{}", st.name),
+                    None => st.name.clone(),
+                };
+                let installed = read_installed_app(paths, &st.name, st.global);
+                let arch = installed
+                    .map(|i| i.architecture)
+                    .unwrap_or_else(|| platform::default_arch().to_string());
+                list.push((AppSpec::parse(&spec_str)?, st.global, arch));
+            }
+        }
+        list
+    } else {
+        let paths_c = paths.clone();
+        let statuses = tokio::task::spawn_blocking(move || compute_status(&paths_c))
+            .await
+            .map_err(|e| HayakuError::Other(e.to_string()))?;
+
+        let mut list = Vec::new();
+        for raw in &args.apps {
+            let parsed = AppSpec::parse(raw)?;
+            let inst = if args.global {
+                read_installed_app(paths, &parsed.name, true)
+            } else {
+                find_installed_app(paths, &parsed.name)
+            };
+            let Some(inst) = inst else {
+                return Err(HayakuError::AppNotInstalled(parsed.name));
+            };
+            if inst.held && !args.force {
+                if !args.quiet {
+                    println!(
+                        "{}",
+                        ui::style_yellow(&format!("Skipping held package '{}'.", inst.name))
+                    );
+                }
+                continue;
+            }
+
+            let is_outdated = statuses
+                .iter()
+                .find(|s| s.name == inst.name && s.global == inst.global)
+                .map(|s| s.outdated)
+                .unwrap_or(true);
+
+            if !is_outdated && !args.force {
+                if !args.quiet {
+                    println!(
+                        "{}: {} (latest version)",
+                        ui::style_green(&inst.name),
+                        inst.version
+                    );
+                }
+                continue;
+            }
+
+            let spec = if parsed.bucket.is_some() {
+                parsed
+            } else if let Some(b) = inst.bucket {
+                AppSpec {
+                    name: inst.name,
+                    bucket: Some(b),
+                    version: None,
+                    local_file: None,
+                }
+            } else {
+                parsed
+            };
+
+            list.push((spec, inst.global, inst.architecture));
+        }
+        list
+    };
+
+    if target_specs.is_empty() {
+        if !args.quiet {
+            println!("{}", ui::style_green("All apps are up to date!"));
+        }
+        return Ok(());
+    }
+
+    // Group by (global, arch) and execute each batch through the concurrent DAG pipeline
+    let mut user_specs = Vec::new();
+    let mut global_specs = Vec::new();
+    let default_arch = platform::default_arch().to_string();
+
+    for (spec, is_global, _arch) in target_specs {
+        if is_global {
+            global_specs.push(spec);
+        } else {
+            user_specs.push(spec);
+        }
+    }
+
+    for (is_global, specs) in [(false, user_specs), (true, global_specs)] {
+        if specs.is_empty() {
+            continue;
+        }
+        paths.ensure_base_dirs(is_global)?;
+        let plan = build_install_plan(paths, &specs, &default_arch, args.independent)?;
+        let opts = PipelineOptions {
+            global: is_global,
+            force: true,
+            is_update: true,
+            no_cache: args.no_cache,
+            skip_hash: args.skip,
+            no_scripts: args.no_scripts,
+            quiet: args.quiet,
+            chunks: args.chunks,
+        };
+        execute_plan(paths, plan, opts, cancel.clone()).await?;
+    }
+
+    Ok(())
+}
+
+/// Update all installed git buckets concurrently with non-blocking streaming progress.
+async fn update_all_buckets_concurrent(
+    paths: &ScoopPaths,
+    quiet: bool,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let buckets = paths.list_bucket_names();
+    if buckets.is_empty() {
+        if !quiet {
+            println!("No buckets installed.");
+        }
+        return Ok(());
+    }
+
+    if !quiet {
+        println!("Updating {} bucket(s) concurrently...", buckets.len());
+    }
+
+    let mp = Arc::new(ui::create_multi_progress(quiet));
+    let concurrency = paths.max_jobs.min(buckets.len().max(1));
+
+    let outcomes: Vec<BucketSyncOutcome> = stream::iter(buckets)
+        .map(|name| {
+            let bdir = paths.bucket_dir(&name);
+            let mp_c = Arc::clone(&mp);
+            let cancel_c = cancel.clone();
+            async move { sync_single_bucket(name, bdir, mp_c, cancel_c).await }
+        })
+        .buffer_unordered(concurrency)
+        .collect()
+        .await;
+
+    if cancel.is_cancelled() {
+        return Err(HayakuError::Cancelled);
+    }
+
+    // Incrementally rebuild the zero-copy binary index cache off the Tokio runtime
+    let paths_c = paths.clone();
+    tokio::task::spawn_blocking(move || refresh_index(&paths_c))
+        .await
+        .ok();
+
+    let mut had_error = false;
+    for outcome in &outcomes {
+        if let Some(ref err) = outcome.err {
+            had_error = true;
+            eprintln!(
+                "  {} {}: {}",
+                ui::style_red("✗"),
+                ui::style_cyan(&outcome.name),
+                err
+            );
+        } else if !quiet {
+            let status = if outcome.changed {
+                ui::style_green("updated")
+            } else {
+                ui::style_dim("up to date")
+            };
+            println!(
+                "  {} {}: {}",
+                ui::style_green("✓"),
+                ui::style_cyan(&outcome.name),
+                status
+            );
+        }
+    }
+
+    if !quiet && !had_error {
+        println!("{}", ui::style_green("Buckets updated successfully!"));
+    }
+
+    Ok(())
+}
+
+async fn sync_single_bucket(
+    name: String,
+    bdir: std::path::PathBuf,
+    mp: Arc<ui::MultiProgressRef>,
+    cancel: CancellationToken,
+) -> BucketSyncOutcome {
+    if !bdir.join(".git").exists() {
+        return BucketSyncOutcome {
+            name,
+            changed: false,
+            err: None,
+        };
+    }
+
+    let sp = ui::make_spinner(&mp, &name, "fetching...");
+    let old_head = read_git_head_quick(&bdir);
+
+    let fut = Command::new("git")
+        .arg("-C")
+        .arg(&bdir)
+        .args(["pull", "--ff-only", "--quiet"])
+        .output();
+
+    let out = tokio::select! {
+        _ = cancel.cancelled() => {
+            sp.finish_and_clear();
+            return BucketSyncOutcome {
+                name,
+                changed: false,
+                err: Some("cancelled".into()),
+            };
+        }
+        res = fut => res,
+    };
+
+    sp.finish_and_clear();
+
+    match out {
+        Ok(o) if o.status.success() => {
+            let new_head = read_git_head_quick(&bdir);
+            BucketSyncOutcome {
+                name,
+                changed: old_head != new_head,
+                err: None,
+            }
+        }
+        Ok(o) => {
+            let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            BucketSyncOutcome {
+                name,
+                changed: false,
+                err: Some(if msg.is_empty() {
+                    format!("git pull exited with {}", o.status)
+                } else {
+                    msg
+                }),
+            }
+        }
+        Err(e) => BucketSyncOutcome {
+            name,
+            changed: false,
+            err: Some(format!("failed to invoke git: {e}")),
+        },
+    }
+}
+
+fn read_git_head_quick(bdir: &std::path::Path) -> String {
+    let mdir = {
+        let sub = bdir.join("bucket");
+        if sub.is_dir() {
+            sub
+        } else {
+            bdir.to_path_buf()
+        }
+    };
+    crate::index::git_meta::read_bucket_meta(bdir, &mdir).head_oid
+}

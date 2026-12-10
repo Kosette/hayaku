@@ -1,0 +1,560 @@
+pub mod partial;
+pub mod spec;
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use crate::error::{HayakuError, Result};
+
+/// Polymorphic Scoop field: either a single string or a list of strings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StringOrVec {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl StringOrVec {
+    pub fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::Single(s) => vec![s],
+            Self::Multiple(v) => v,
+        }
+    }
+
+    pub fn as_vec(&self) -> Vec<String> {
+        match self {
+            Self::Single(s) => vec![s.clone()],
+            Self::Multiple(v) => v.clone(),
+        }
+    }
+}
+
+/// Scoop `bin` entry: `"path/to/foo.exe"` or `["path/to/foo.exe", "alias", "--flag"]`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BinEntry {
+    Simple(String),
+    Detailed(Vec<String>),
+}
+
+impl BinEntry {
+    pub fn to_spec(&self) -> Option<BinSpec> {
+        match self {
+            Self::Simple(target) => {
+                let alias = Path::new(target)
+                    .file_stem()
+                    .and_then(|s| s.to_str())?
+                    .to_string();
+                Some(BinSpec {
+                    target: target.clone(),
+                    alias,
+                    args: Vec::new(),
+                })
+            }
+            Self::Detailed(items) => {
+                let target = items.first()?.clone();
+                let alias = items
+                    .get(1)
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .or_else(|| {
+                        Path::new(&target)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.to_string())
+                    })?;
+                let args = if items.len() > 2 {
+                    items[2..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                Some(BinSpec {
+                    target,
+                    alias,
+                    args,
+                })
+            }
+        }
+    }
+
+    pub fn display_name(&self) -> Option<String> {
+        self.to_spec().map(|s| s.alias)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BinSpec {
+    pub target: String,
+    pub alias: String,
+    pub args: Vec<String>,
+}
+
+/// Scoop `bin` field: single entry or array of entries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BinList {
+    Single(BinEntry),
+    Multiple(Vec<BinEntry>),
+}
+
+impl BinList {
+    pub fn to_specs(&self) -> Vec<BinSpec> {
+        match self {
+            Self::Single(e) => e.to_spec().into_iter().collect(),
+            Self::Multiple(v) => v.iter().filter_map(|e| e.to_spec()).collect(),
+        }
+    }
+}
+
+/// Scoop `persist` entry: `"dir"` or `["source_in_app", "target_in_persist"]`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PersistEntry {
+    Simple(String),
+    Mapped(Vec<String>),
+}
+
+impl PersistEntry {
+    pub fn to_spec(&self) -> Option<PersistSpec> {
+        match self {
+            Self::Simple(s) => Some(PersistSpec {
+                source: s.clone(),
+                target: s.clone(),
+            }),
+            Self::Mapped(v) => {
+                let source = v.first()?.clone();
+                let target = v.get(1).cloned().unwrap_or_else(|| source.clone());
+                Some(PersistSpec { source, target })
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PersistSpec {
+    pub source: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PersistList {
+    Single(PersistEntry),
+    Multiple(Vec<PersistEntry>),
+}
+
+impl PersistList {
+    pub fn to_specs(&self) -> Vec<PersistSpec> {
+        match self {
+            Self::Single(e) => e.to_spec().into_iter().collect(),
+            Self::Multiple(v) => v.iter().filter_map(|e| e.to_spec()).collect(),
+        }
+    }
+}
+
+/// Scoop `license` field: `"MIT"` or `{ "identifier": "MIT", "url": "..." }`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum License {
+    Simple(String),
+    Object {
+        identifier: String,
+        #[serde(default)]
+        url: Option<String>,
+    },
+}
+
+impl License {
+    pub fn display(&self) -> String {
+        match self {
+            Self::Simple(s) => s.clone(),
+            Self::Object { identifier, url } => match url {
+                Some(u) => format!("{identifier} ({u})"),
+                None => identifier.clone(),
+            },
+        }
+    }
+}
+
+/// Scoop `installer` / `uninstaller` object.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InstallerSpec {
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub args: Option<StringOrVec>,
+    #[serde(default)]
+    pub script: Option<StringOrVec>,
+    #[serde(default)]
+    pub keep: Option<bool>,
+}
+
+/// Per-architecture overrides inside `manifest.architecture`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArchSpec {
+    #[serde(default)]
+    pub url: Option<StringOrVec>,
+    #[serde(default)]
+    pub hash: Option<StringOrVec>,
+    #[serde(default)]
+    pub extract_dir: Option<StringOrVec>,
+    #[serde(default)]
+    pub extract_to: Option<StringOrVec>,
+    #[serde(default)]
+    pub bin: Option<BinList>,
+    #[serde(default)]
+    pub env_add_path: Option<StringOrVec>,
+    #[serde(default)]
+    pub env_set: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub pre_install: Option<StringOrVec>,
+    #[serde(default)]
+    pub post_install: Option<StringOrVec>,
+    #[serde(default)]
+    pub pre_uninstall: Option<StringOrVec>,
+    #[serde(default)]
+    pub post_uninstall: Option<StringOrVec>,
+    #[serde(default)]
+    pub installer: Option<InstallerSpec>,
+    #[serde(default)]
+    pub uninstaller: Option<InstallerSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArchMap {
+    #[serde(rename = "64bit", default)]
+    pub bit64: Option<ArchSpec>,
+    #[serde(rename = "32bit", default)]
+    pub bit32: Option<ArchSpec>,
+    #[serde(default)]
+    pub arm64: Option<ArchSpec>,
+}
+
+/// Full Scoop Manifest schema.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Manifest {
+    pub version: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub homepage: Option<String>,
+    #[serde(default)]
+    pub license: Option<License>,
+    #[serde(default)]
+    pub notes: Option<StringOrVec>,
+    #[serde(default)]
+    pub depends: Option<StringOrVec>,
+    #[serde(default)]
+    pub url: Option<StringOrVec>,
+    #[serde(default)]
+    pub hash: Option<StringOrVec>,
+    #[serde(default)]
+    pub extract_dir: Option<StringOrVec>,
+    #[serde(default)]
+    pub extract_to: Option<StringOrVec>,
+    #[serde(default)]
+    pub bin: Option<BinList>,
+    #[serde(default)]
+    pub env_add_path: Option<StringOrVec>,
+    #[serde(default)]
+    pub env_set: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub persist: Option<PersistList>,
+    #[serde(default)]
+    pub pre_install: Option<StringOrVec>,
+    #[serde(default)]
+    pub post_install: Option<StringOrVec>,
+    #[serde(default)]
+    pub pre_uninstall: Option<StringOrVec>,
+    #[serde(default)]
+    pub post_uninstall: Option<StringOrVec>,
+    #[serde(default)]
+    pub installer: Option<InstallerSpec>,
+    #[serde(default)]
+    pub uninstaller: Option<InstallerSpec>,
+    #[serde(default)]
+    pub architecture: Option<ArchMap>,
+    #[serde(default)]
+    pub innosetup: Option<bool>,
+}
+
+/// Parsed URL item (handles Scoop's `#/custom_name.ext` fragment rename syntax).
+#[derive(Debug, Clone)]
+pub struct DownloadItem {
+    /// Raw URL as written in manifest (including fragment, used for cache naming)
+    pub raw_url: String,
+    /// Actual HTTP URL without `#/...` fragment
+    pub fetch_url: String,
+    /// Filename to save/detect archive format from
+    pub filename: String,
+    /// Optional expected hash (`sha256:...`, `sha512:...`, `sha1:...`, `md5:...`, or bare sha256)
+    pub hash: Option<String>,
+    pub extract_dir: Option<String>,
+    pub extract_to: Option<String>,
+}
+
+/// Architecture-merged, ready-to-execute manifest representation.
+#[derive(Debug, Clone)]
+pub struct ResolvedManifest {
+    pub version: String,
+    pub architecture: String,
+    pub description: Option<String>,
+    pub homepage: Option<String>,
+    pub license: Option<License>,
+    pub notes: Vec<String>,
+    pub depends: Vec<String>,
+    pub downloads: Vec<DownloadItem>,
+    pub bins: Vec<BinSpec>,
+    pub env_add_path: Vec<String>,
+    pub env_set: BTreeMap<String, String>,
+    pub persist: Vec<PersistSpec>,
+    pub pre_install: Vec<String>,
+    pub post_install: Vec<String>,
+    pub pre_uninstall: Vec<String>,
+    pub post_uninstall: Vec<String>,
+    pub installer: Option<InstallerSpec>,
+    pub uninstaller: Option<InstallerSpec>,
+}
+
+impl Manifest {
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path).map_err(|e| HayakuError::io_path(path, e))?;
+        Self::parse_str(&raw, &path.display().to_string())
+    }
+
+    pub fn parse_str(raw: &str, context: &str) -> Result<Self> {
+        // Strip UTF-8 BOM if present (some Windows Scoop manifests contain BOM)
+        let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        serde_json::from_str(clean).map_err(|e| HayakuError::Json {
+            context: context.to_string(),
+            source: e,
+        })
+    }
+
+    /// Resolve architecture-specific fields with fallback chain (e.g. arm64 -> 64bit -> 32bit -> top-level).
+    pub fn resolve_for_arch(&self, requested_arch: &str) -> ResolvedManifest {
+        let (chosen_arch, arch_spec) = self.pick_arch_spec(requested_arch);
+
+        let urls = arch_spec
+            .and_then(|a| a.url.as_ref())
+            .or(self.url.as_ref())
+            .map(StringOrVec::as_vec)
+            .unwrap_or_default();
+
+        let hashes = arch_spec
+            .and_then(|a| a.hash.as_ref())
+            .or(self.hash.as_ref())
+            .map(StringOrVec::as_vec)
+            .unwrap_or_default();
+
+        let extract_dirs = arch_spec
+            .and_then(|a| a.extract_dir.as_ref())
+            .or(self.extract_dir.as_ref())
+            .map(StringOrVec::as_vec)
+            .unwrap_or_default();
+
+        let extract_tos = arch_spec
+            .and_then(|a| a.extract_to.as_ref())
+            .or(self.extract_to.as_ref())
+            .map(StringOrVec::as_vec)
+            .unwrap_or_default();
+
+        let downloads = urls
+            .into_iter()
+            .enumerate()
+            .map(|(i, raw_url)| {
+                let (fetch_url, filename) = parse_scoop_url(&raw_url);
+                let hash = hashes.get(i).cloned();
+                let extract_dir = extract_dirs
+                    .get(i)
+                    .or_else(|| {
+                        if extract_dirs.len() == 1 {
+                            extract_dirs.first()
+                        } else {
+                            None
+                        }
+                    })
+                    .cloned();
+                let extract_to = extract_tos
+                    .get(i)
+                    .or_else(|| {
+                        if extract_tos.len() == 1 {
+                            extract_tos.first()
+                        } else {
+                            None
+                        }
+                    })
+                    .cloned();
+                DownloadItem {
+                    raw_url,
+                    fetch_url,
+                    filename,
+                    hash,
+                    extract_dir,
+                    extract_to,
+                }
+            })
+            .collect();
+
+        let bins = arch_spec
+            .and_then(|a| a.bin.as_ref())
+            .or(self.bin.as_ref())
+            .map(BinList::to_specs)
+            .unwrap_or_default();
+
+        let env_add_path = arch_spec
+            .and_then(|a| a.env_add_path.as_ref())
+            .or(self.env_add_path.as_ref())
+            .map(StringOrVec::as_vec)
+            .unwrap_or_default();
+
+        let mut env_set = self.env_set.clone().unwrap_or_default();
+        if let Some(arch_env) = arch_spec.and_then(|a| a.env_set.as_ref()) {
+            for (k, v) in arch_env {
+                env_set.insert(k.clone(), v.clone());
+            }
+        }
+
+        let persist = self
+            .persist
+            .as_ref()
+            .map(PersistList::to_specs)
+            .unwrap_or_default();
+
+        let pre_install = arch_spec
+            .and_then(|a| a.pre_install.as_ref())
+            .or(self.pre_install.as_ref())
+            .map(StringOrVec::as_vec)
+            .unwrap_or_default();
+
+        let post_install = arch_spec
+            .and_then(|a| a.post_install.as_ref())
+            .or(self.post_install.as_ref())
+            .map(StringOrVec::as_vec)
+            .unwrap_or_default();
+
+        let pre_uninstall = arch_spec
+            .and_then(|a| a.pre_uninstall.as_ref())
+            .or(self.pre_uninstall.as_ref())
+            .map(StringOrVec::as_vec)
+            .unwrap_or_default();
+
+        let post_uninstall = arch_spec
+            .and_then(|a| a.post_uninstall.as_ref())
+            .or(self.post_uninstall.as_ref())
+            .map(StringOrVec::as_vec)
+            .unwrap_or_default();
+
+        let installer = arch_spec
+            .and_then(|a| a.installer.clone())
+            .or_else(|| self.installer.clone());
+
+        let uninstaller = arch_spec
+            .and_then(|a| a.uninstaller.clone())
+            .or_else(|| self.uninstaller.clone());
+
+        ResolvedManifest {
+            version: self.version.clone(),
+            architecture: chosen_arch.to_string(),
+            description: self.description.clone(),
+            homepage: self.homepage.clone(),
+            license: self.license.clone(),
+            notes: self
+                .notes
+                .as_ref()
+                .map(StringOrVec::as_vec)
+                .unwrap_or_default(),
+            depends: self
+                .depends
+                .as_ref()
+                .map(StringOrVec::as_vec)
+                .unwrap_or_default(),
+            downloads,
+            bins,
+            env_add_path,
+            env_set,
+            persist,
+            pre_install,
+            post_install,
+            pre_uninstall,
+            post_uninstall,
+            installer,
+            uninstaller,
+        }
+    }
+
+    fn pick_arch_spec<'a>(&'a self, requested: &'a str) -> (&'a str, Option<&'a ArchSpec>) {
+        let Some(map) = &self.architecture else {
+            return (requested, None);
+        };
+        match requested {
+            "arm64" => {
+                if let Some(s) = map.arm64.as_ref() {
+                    ("arm64", Some(s))
+                } else if let Some(s) = map.bit64.as_ref() {
+                    ("64bit", Some(s))
+                } else if let Some(s) = map.bit32.as_ref() {
+                    ("32bit", Some(s))
+                } else {
+                    (requested, None)
+                }
+            }
+            "32bit" => {
+                if let Some(s) = map.bit32.as_ref() {
+                    ("32bit", Some(s))
+                } else if let Some(s) = map.bit64.as_ref() {
+                    ("64bit", Some(s))
+                } else {
+                    (requested, None)
+                }
+            }
+            _ => {
+                if let Some(s) = map.bit64.as_ref() {
+                    ("64bit", Some(s))
+                } else if let Some(s) = map.bit32.as_ref() {
+                    ("32bit", Some(s))
+                } else if let Some(s) = map.arm64.as_ref() {
+                    ("arm64", Some(s))
+                } else {
+                    (requested, None)
+                }
+            }
+        }
+    }
+}
+
+/// Parse Scoop URL syntax `https://example.com/file.zip#/dl.7z` -> `(fetch_url, filename)`.
+pub fn parse_scoop_url(raw: &str) -> (String, String) {
+    if let Some((base, frag)) = raw.split_once("#/") {
+        let renamed = frag
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("download");
+        return (base.to_string(), renamed.to_string());
+    }
+
+    let without_frag = raw.split('#').next().unwrap_or(raw);
+    let filename = url::Url::parse(without_frag)
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut segs| segs.next_back().map(|s| s.to_string()))
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            without_frag
+                .rsplit('/')
+                .next()
+                .unwrap_or("download")
+                .split('?')
+                .next()
+                .unwrap_or("download")
+                .to_string()
+        });
+
+    (without_frag.to_string(), filename)
+}

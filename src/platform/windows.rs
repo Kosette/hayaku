@@ -1,0 +1,381 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+};
+use winreg::RegKey;
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
+
+use crate::error::{HayakuError, Result};
+use crate::platform::ScriptContext;
+
+pub fn create_dir_link(link: &Path, target: &Path) -> Result<()> {
+    if let Some(parent) = link.parent() {
+        fs::create_dir_all(parent).map_err(|e| HayakuError::io_path(parent, e))?;
+    }
+    if is_link(link) || link.exists() {
+        let _ = remove_link(link);
+    }
+    junction::create(target, link).map_err(|e| {
+        HayakuError::Platform(format!(
+            "failed to create junction {:?} -> {:?}: {}",
+            link, target, e
+        ))
+    })
+}
+
+pub fn create_file_link(link: &Path, target: &Path) -> Result<()> {
+    if let Some(parent) = link.parent() {
+        fs::create_dir_all(parent).map_err(|e| HayakuError::io_path(parent, e))?;
+    }
+    if is_link(link) || link.exists() {
+        let _ = fs::remove_file(link);
+    }
+    // Try symlink_file first, then hard_link (doesn't require Developer Mode / admin), then copy.
+    if std::os::windows::fs::symlink_file(target, link).is_ok() {
+        return Ok(());
+    }
+    if fs::hard_link(target, link).is_ok() {
+        return Ok(());
+    }
+    fs::copy(target, link).map_err(|e| HayakuError::io_path(link, e))?;
+    Ok(())
+}
+
+pub fn is_link(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn remove_link(link: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(link) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(HayakuError::io_path(link, e)),
+    };
+
+    if meta.is_dir() || junction::exists(link).unwrap_or(false) {
+        // Removing a junction via junction::delete or remove_dir only deletes the reparse point.
+        if junction::delete(link).is_err() {
+            fs::remove_dir(link).map_err(|e| HayakuError::io_path(link, e))?;
+        }
+    } else {
+        fs::remove_file(link).map_err(|e| HayakuError::io_path(link, e))?;
+    }
+    Ok(())
+}
+
+pub fn read_link_target(link: &Path) -> Result<PathBuf> {
+    if let Ok(target) = junction::get_target(link) {
+        return Ok(target);
+    }
+    fs::read_link(link).map_err(|e| HayakuError::io_path(link, e))
+}
+
+pub fn create_shim(
+    shims_dir: &Path,
+    scoop_root: &Path,
+    target: &Path,
+    alias: &str,
+    args: &[String],
+) -> Result<()> {
+    fs::create_dir_all(shims_dir).map_err(|e| HayakuError::io_path(shims_dir, e))?;
+
+    let ext = target
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let target_str = target.to_string_lossy();
+    let args_str = args.join(" ");
+
+    // Script targets (.cmd/.bat/.ps1) get lightweight wrapper scripts, matching Scoop behavior.
+    match ext.as_str() {
+        "ps1" => {
+            let shim_ps1 = shims_dir.join(format!("{alias}.ps1"));
+            let content = if args_str.is_empty() {
+                format!("& \"{target_str}\" @args\n")
+            } else {
+                format!("& \"{target_str}\" {args_str} @args\n")
+            };
+            fs::write(&shim_ps1, content).map_err(|e| HayakuError::io_path(&shim_ps1, e))?;
+            let shim_cmd = shims_dir.join(format!("{alias}.cmd"));
+            let cmd_content = format!(
+                "@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"{}\" {}\r\n",
+                shim_ps1.display(),
+                "%*"
+            );
+            fs::write(&shim_cmd, cmd_content).map_err(|e| HayakuError::io_path(&shim_cmd, e))?;
+            return Ok(());
+        }
+        "cmd" | "bat" => {
+            let shim_cmd = shims_dir.join(format!("{alias}.cmd"));
+            let content = if args_str.is_empty() {
+                format!("@\"{target_str}\" %*\r\n")
+            } else {
+                format!("@\"{target_str}\" {args_str} %*\r\n")
+            };
+            fs::write(&shim_cmd, content).map_err(|e| HayakuError::io_path(&shim_cmd, e))?;
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    // Write Scoop-standard .shim metadata file
+    let shim_file = shims_dir.join(format!("{alias}.shim"));
+    let mut shim_content = format!("path = \"{target_str}\"\n");
+    if !args_str.is_empty() {
+        shim_content.push_str(&format!("args = {args_str}\n"));
+    }
+    fs::write(&shim_file, shim_content).map_err(|e| HayakuError::io_path(&shim_file, e))?;
+
+    // Prefer copying existing native Scoop shim.exe if present; otherwise write a fast .cmd shim.
+    let candidates = [
+        scoop_root.join("apps/scoop/current/supporting/shims/kiennq/shim.exe"),
+        scoop_root.join("apps/scoop/current/supporting/shims/71/shim.exe"),
+        scoop_root.join("apps/scoop/current/supporting/shims/scoopcs/shim.exe"),
+    ];
+
+    if let Some(template) = candidates.iter().find(|p| p.is_file()) {
+        let shim_exe = shims_dir.join(format!("{alias}.exe"));
+        fs::copy(template, &shim_exe).map_err(|e| HayakuError::io_path(&shim_exe, e))?;
+    } else {
+        let shim_cmd = shims_dir.join(format!("{alias}.cmd"));
+        let cmd_content = if args_str.is_empty() {
+            format!("@\"{target_str}\" %*\r\n")
+        } else {
+            format!("@\"{target_str}\" {args_str} %*\r\n")
+        };
+        fs::write(&shim_cmd, cmd_content).map_err(|e| HayakuError::io_path(&shim_cmd, e))?;
+    }
+
+    Ok(())
+}
+
+pub fn remove_shim(shims_dir: &Path, alias: &str) -> Result<()> {
+    for ext in ["exe", "shim", "cmd", "bat", "ps1"] {
+        let p = shims_dir.join(format!("{alias}.{ext}"));
+        if p.exists() || is_link(&p) {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    let bare = shims_dir.join(alias);
+    if bare.exists() || is_link(&bare) {
+        let _ = fs::remove_file(&bare);
+    }
+    Ok(())
+}
+
+pub struct EnvBatchImpl {
+    global: bool,
+    add_paths: Vec<String>,
+    remove_paths: Vec<String>,
+    set_vars: BTreeMap<String, String>,
+    remove_vars: Vec<String>,
+}
+
+impl EnvBatchImpl {
+    pub fn new(_scoop_root: &Path, global: bool) -> Self {
+        Self {
+            global,
+            add_paths: Vec::new(),
+            remove_paths: Vec::new(),
+            set_vars: BTreeMap::new(),
+            remove_vars: Vec::new(),
+        }
+    }
+
+    pub fn add_path(&mut self, path: &Path) {
+        self.add_paths.push(path.to_string_lossy().into_owned());
+    }
+
+    pub fn remove_path(&mut self, path: &Path) {
+        self.remove_paths.push(path.to_string_lossy().into_owned());
+    }
+
+    pub fn set_var(&mut self, key: &str, value: &str) {
+        self.set_vars.insert(key.to_string(), value.to_string());
+    }
+
+    pub fn remove_var(&mut self, key: &str) {
+        self.remove_vars.push(key.to_string());
+    }
+
+    pub fn commit(self) -> Result<()> {
+        if self.add_paths.is_empty()
+            && self.remove_paths.is_empty()
+            && self.set_vars.is_empty()
+            && self.remove_vars.is_empty()
+        {
+            return Ok(());
+        }
+
+        let (root_hive, subkey) = if self.global {
+            (
+                HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            )
+        } else {
+            (HKEY_CURRENT_USER, "Environment")
+        };
+
+        let env_key = RegKey::predef(root_hive)
+            .open_subkey_with_flags(subkey, KEY_READ | KEY_WRITE)
+            .map_err(|e| HayakuError::Platform(format!("failed to open registry env key: {e}")))?;
+
+        let mut changed = false;
+
+        if !self.add_paths.is_empty() || !self.remove_paths.is_empty() {
+            let current_path: String = env_key.get_value("Path").unwrap_or_default();
+            let mut entries: Vec<String> = current_path
+                .split(';')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .collect();
+
+            for rm in &self.remove_paths {
+                let norm = normalize_win_path(rm);
+                let before = entries.len();
+                entries.retain(|e| normalize_win_path(e) != norm);
+                if entries.len() != before {
+                    changed = true;
+                }
+            }
+
+            for add in &self.add_paths {
+                let norm = normalize_win_path(add);
+                if !entries.iter().any(|e| normalize_win_path(e) == norm) {
+                    entries.push(add.clone());
+                    changed = true;
+                }
+            }
+
+            if changed {
+                let joined = entries.join(";");
+                env_key
+                    .set_value("Path", &joined)
+                    .map_err(|e| HayakuError::Platform(format!("failed to write Path: {e}")))?;
+            }
+        }
+
+        for (k, v) in self.set_vars {
+            env_key
+                .set_value(&k, &v)
+                .map_err(|e| HayakuError::Platform(format!("failed to set env {k}: {e}")))?;
+            changed = true;
+        }
+
+        for k in self.remove_vars {
+            if env_key.delete_value(&k).is_ok() {
+                changed = true;
+            }
+        }
+
+        if changed {
+            broadcast_env_change();
+        }
+        Ok(())
+    }
+}
+
+fn normalize_win_path(p: &str) -> String {
+    p.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase()
+}
+
+fn broadcast_env_change() {
+    let wide: Vec<u16> = std::ffi::OsStr::new("Environment")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut _result: usize = 0;
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            wide.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            2000,
+            &mut _result,
+        );
+    }
+}
+
+pub async fn run_lifecycle_scripts(
+    phase: &str,
+    scripts: &[String],
+    ctx: &ScriptContext,
+) -> Result<()> {
+    let shell = if which_exists("pwsh.exe") {
+        "pwsh.exe"
+    } else if which_exists("powershell.exe") {
+        "powershell.exe"
+    } else {
+        return Ok(());
+    };
+
+    let prelude = format!(
+        "$app = '{}'; $version = '{}'; $bucket = '{}'; $architecture = '{}'; $global = ${}; \
+         $dir = '{}'; $original_dir = '{}'; $persist_dir = '{}'; $scoopdir = '{}';\n",
+        ps_escape(&ctx.app),
+        ps_escape(&ctx.version),
+        ps_escape(ctx.bucket.as_deref().unwrap_or("")),
+        ps_escape(&ctx.architecture),
+        if ctx.global { "true" } else { "false" },
+        ps_escape(&ctx.dir.to_string_lossy()),
+        ps_escape(&ctx.original_dir.to_string_lossy()),
+        ps_escape(&ctx.persist_dir.to_string_lossy()),
+        ps_escape(&ctx.scoop_dir.to_string_lossy()),
+    );
+    let body = format!("{prelude}{}", scripts.join("\n"));
+
+    let status = tokio::process::Command::new(shell)
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &body,
+        ])
+        .current_dir(&ctx.dir)
+        .status()
+        .await
+        .map_err(|e| HayakuError::ExternalTool {
+            tool: shell.to_string(),
+            message: format!("failed to run {phase} script: {e}"),
+        })?;
+
+    if !status.success() {
+        return Err(HayakuError::ExternalTool {
+            tool: shell.to_string(),
+            message: format!("{phase} script exited with status {status}"),
+        });
+    }
+    Ok(())
+}
+
+fn ps_escape(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+fn which_exists(exe: &str) -> bool {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&paths) {
+            if p.join(exe).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
