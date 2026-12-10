@@ -4,7 +4,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
 };
@@ -18,8 +20,8 @@ pub fn create_dir_link(link: &Path, target: &Path) -> Result<()> {
     if let Some(parent) = link.parent() {
         fs::create_dir_all(parent).map_err(|e| HayakuError::io_path(parent, e))?;
     }
-    if is_link(link) || link.exists() {
-        let _ = remove_link(link);
+    if fs::symlink_metadata(link).is_ok() {
+        remove_link(link)?;
     }
     junction::create(target, link).map_err(|e| {
         HayakuError::Platform(format!(
@@ -33,18 +35,21 @@ pub fn create_file_link(link: &Path, target: &Path) -> Result<()> {
     if let Some(parent) = link.parent() {
         fs::create_dir_all(parent).map_err(|e| HayakuError::io_path(parent, e))?;
     }
-    if is_link(link) || link.exists() {
-        let _ = fs::remove_file(link);
+    if fs::symlink_metadata(link).is_ok() {
+        remove_link(link)?;
     }
-    // Try symlink_file first, then hard_link (doesn't require Developer Mode / admin), then copy.
+    // 1. 优先尝试文件符号链接（需开发者模式或管理员权限）
     if std::os::windows::fs::symlink_file(target, link).is_ok() {
         return Ok(());
     }
-    if fs::hard_link(target, link).is_ok() {
-        return Ok(());
-    }
-    fs::copy(target, link).map_err(|e| HayakuError::io_path(link, e))?;
-    Ok(())
+    // 2. 回退到 NTFS 硬链接（无需管理员权限，与原版 Scoop 一致，且删除硬链接不会删掉 persist 原文件）
+    fs::hard_link(target, link).map_err(|e| {
+        HayakuError::Platform(format!(
+            "failed to link persisted file {:?} -> {:?}: {e}. \
+             Ensure apps/ and persist/ are on the same NTFS volume or enable Windows Developer Mode",
+            link, target
+        ))
+    })
 }
 
 pub fn is_link(path: &Path) -> bool {
@@ -64,12 +69,32 @@ pub fn remove_link(link: &Path) -> Result<()> {
         Err(e) => return Err(HayakuError::io_path(link, e)),
     };
 
-    if meta.is_dir() || junction::exists(link).unwrap_or(false) {
-        // Removing a junction via junction::delete or remove_dir only deletes the reparse point.
-        if junction::delete(link).is_err() {
-            fs::remove_dir(link).map_err(|e| HayakuError::io_path(link, e))?;
+    let is_dir_entry = meta.is_dir()
+        || (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
+        || junction::exists(link).unwrap_or(false);
+
+    if is_dir_entry {
+        // 先剥离重解析点，使 link 变为无目标的普通空目录（绝不触碰目标目录），再清除只读并删除空目录本身
+        let _ = junction::delete(link);
+        if let Ok(m) = fs::symlink_metadata(link)
+            && !is_link(link)
+            && m.permissions().readonly()
+        {
+            let mut perms = m.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(link, perms);
         }
+
+        fs::remove_dir(link).map_err(|e| HayakuError::io_path(link, e))?;
     } else {
+        // 仅对非符号链接的普通文件/硬链接清除只读属性，再删除
+        if !meta.file_type().is_symlink() && meta.permissions().readonly() {
+            let mut perms = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(link, perms);
+        }
         fs::remove_file(link).map_err(|e| HayakuError::io_path(link, e))?;
     }
     Ok(())

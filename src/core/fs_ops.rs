@@ -57,7 +57,7 @@ pub fn remove_dir_parallel_safe(path: &Path) -> Result<()> {
 /// Atomically rename `path` to a sibling `.removing.<pid>` temp name, then delete in parallel.
 /// Ensures interrupted removals never leave a corrupted active app or bucket directory.
 pub fn atomic_remove_dir_parallel(path: &Path) -> Result<()> {
-    if !path.exists() && !platform::is_link(path) {
+    if fs::symlink_metadata(path).is_err() {
         return Ok(());
     }
     if platform::is_link(path) {
@@ -76,24 +76,32 @@ pub fn atomic_remove_dir_parallel(path: &Path) -> Result<()> {
         .unwrap_or("target");
     let trash_path = path.with_file_name(format!(".{file_name}.removing.{pid}.{nanos}"));
 
-    if fs::rename(path, &trash_path).is_ok() {
-        remove_dir_parallel_safe(&trash_path)
-    } else {
-        // Fallback to direct safe parallel removal if rename fails (e.g. open file handle)
-        remove_dir_parallel_safe(path)
+    match fs::rename(path, &trash_path) {
+        Ok(()) => remove_dir_parallel_safe(&trash_path),
+        Err(e) if is_file_locked_error(&e) => Err(HayakuError::Platform(format!(
+            "cannot remove {:?}: files are in use by another process ({e}). \
+             Please close running instances of the app and retry",
+            path
+        ))),
+        Err(_) => remove_dir_parallel_safe(path),
     }
+}
+
+fn is_file_locked_error(err: &std::io::Error) -> bool {
+    // Windows: ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+    matches!(err.raw_os_error(), Some(5) | Some(32) | Some(33))
+        || err.kind() == std::io::ErrorKind::PermissionDenied
 }
 
 /// Atomically point `apps/<app>/current` to `target_version_dir`.
 pub fn swap_current_link(app_dir: &Path, target_version_dir: &Path) -> Result<()> {
     let current = app_dir.join("current");
-    if platform::is_link(&current) || current.exists() {
+    if fs::symlink_metadata(&current).is_ok() {
         platform::remove_link(&current)?;
     }
     platform::create_dir_link(&current, target_version_dir)
 }
 
-/// Clear read-only attribute (common in `.git/objects` on Windows) before deletion.
 fn make_writable(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path) {
         let mut perms = meta.permissions();
