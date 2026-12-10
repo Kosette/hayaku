@@ -16,6 +16,7 @@ use crate::core::fs_ops::{atomic_remove_dir_parallel, swap_current_link};
 use crate::core::lock::AppLock;
 use crate::core::persist::{link_persist_entries, unlink_persist_entries};
 use crate::core::shim::{create_app_shims, remove_app_shims};
+use crate::core::shortcut::{create_app_shortcuts, remove_app_shortcuts};
 use crate::core::state::{
     InstallInfo, read_installed_app, resolve_manifest_json, write_install_info,
 };
@@ -353,6 +354,7 @@ async fn install_single_node(
 
     if let Some(ref old_m) = old_manifest {
         let _ = remove_app_shims(paths, &old_m.bins, opts.global);
+        let _ = remove_app_shortcuts(paths, &old_m.shortcuts, opts.global);
         let mut pending = env_changes.lock().unwrap();
         let current_dir = paths.app_current_dir(&node.name, opts.global);
         for rel in &old_m.env_add_path {
@@ -424,6 +426,7 @@ async fn install_single_node(
 
     // Create shims pointing through `current/`
     create_app_shims(paths, &node.name, &node.resolved.bins, opts.global)?;
+    create_app_shortcuts(paths, &node.name, &node.resolved.shortcuts, opts.global)?;
 
     // Queue batched PATH / env_set updates
     if !node.resolved.env_add_path.is_empty() || !node.resolved.env_set.is_empty() {

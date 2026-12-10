@@ -218,3 +218,38 @@ pub async fn run_lifecycle_scripts(
     .map_err(|e| HayakuError::io_path(&log_path, e))?;
     Ok(())
 }
+
+pub fn create_shortcut(
+    scoop_root: &Path,
+    _global: bool,
+    name: &str,
+    target: &Path,
+    working_dir: &Path,
+    args: Option<&str>,
+    icon: Option<(&Path, i32)>,
+) -> Result<()> {
+    let dir = scoop_root.join(".sim_shortcuts");
+    let rel = name.replace('\\', "/");
+    let lnk = dir.join(format!("{rel}.lnk"));
+    if let Some(p) = lnk.parent() {
+        fs::create_dir_all(p).map_err(|e| HayakuError::io_path(p, e))?;
+    }
+    let body = format!(
+        "target={}\nworking_dir={}\nargs={}\nicon={:?}\n",
+        target.display(),
+        working_dir.display(),
+        args.unwrap_or(""),
+        icon
+    );
+    fs::write(&lnk, body).map_err(|e| HayakuError::io_path(&lnk, e))
+}
+
+pub fn remove_shortcut(scoop_root: &Path, _global: bool, name: &str) -> Result<()> {
+    let lnk = scoop_root
+        .join(".sim_shortcuts")
+        .join(format!("{}.lnk", name.replace('\\', "/")));
+    if lnk.exists() {
+        let _ = fs::remove_file(&lnk);
+    }
+    Ok(())
+}

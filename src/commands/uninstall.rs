@@ -6,6 +6,7 @@ use crate::core::fs_ops::atomic_remove_dir_parallel;
 use crate::core::lock::AppLock;
 use crate::core::persist::unlink_persist_entries;
 use crate::core::shim::remove_app_shims;
+use crate::core::shortcut::remove_app_shortcuts;
 use crate::core::state::{
     find_installed_app, list_app_versions, list_installed_apps, read_installed_app,
     resolve_manifest_json,
@@ -84,6 +85,7 @@ pub async fn run(paths: &ScoopPaths, args: UninstallArgs) -> Result<()> {
 
             // Remove shims
             remove_app_shims(paths, &res.bins, is_global)?;
+            remove_app_shortcuts(paths, &res.shortcuts, is_global)?;
 
             // Queue batched PATH / env_set removals
             for rel in &res.env_add_path {

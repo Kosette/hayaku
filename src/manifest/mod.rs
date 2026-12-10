@@ -8,6 +8,42 @@ use std::path::Path;
 
 use crate::error::{HayakuError, Result};
 
+#[derive(Debug, Clone)]
+pub struct ShortcutSpec {
+    pub target: String,
+    pub name: String,
+    pub args: Option<String>,
+    pub icon: Option<String>,
+}
+
+impl ShortcutSpec {
+    pub fn from_raw_list(raw: &[Vec<String>]) -> Vec<Self> {
+        raw.iter()
+            .filter_map(|items| {
+                let target = items.first()?.trim().to_string();
+                let name = items.get(1)?.trim().to_string();
+                if target.is_empty() || name.is_empty() {
+                    return None;
+                }
+                let args = items
+                    .get(2)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let icon = items
+                    .get(3)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                Some(Self {
+                    target,
+                    name,
+                    args,
+                    icon,
+                })
+            })
+            .collect()
+    }
+}
+
 /// Polymorphic Scoop field: either a single string or a list of strings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -206,6 +242,8 @@ pub struct ArchSpec {
     #[serde(default)]
     pub bin: Option<BinList>,
     #[serde(default)]
+    pub shortcuts: Option<Vec<Vec<String>>>,
+    #[serde(default)]
     pub env_add_path: Option<StringOrVec>,
     #[serde(default)]
     pub env_set: Option<BTreeMap<String, String>>,
@@ -258,6 +296,8 @@ pub struct Manifest {
     #[serde(default)]
     pub bin: Option<BinList>,
     #[serde(default)]
+    pub shortcuts: Option<Vec<Vec<String>>>,
+    #[serde(default)]
     pub env_add_path: Option<StringOrVec>,
     #[serde(default)]
     pub env_set: Option<BTreeMap<String, String>>,
@@ -308,6 +348,7 @@ pub struct ResolvedManifest {
     pub depends: Vec<String>,
     pub downloads: Vec<DownloadItem>,
     pub bins: Vec<BinSpec>,
+    pub shortcuts: Vec<ShortcutSpec>,
     pub env_add_path: Vec<String>,
     pub env_set: BTreeMap<String, String>,
     pub persist: Vec<PersistSpec>,
@@ -405,6 +446,12 @@ impl Manifest {
             .map(BinList::to_specs)
             .unwrap_or_default();
 
+        let shortcuts = arch_spec
+            .and_then(|a| a.shortcuts.as_ref())
+            .or(self.shortcuts.as_ref())
+            .map(|v| ShortcutSpec::from_raw_list(v))
+            .unwrap_or_default();
+
         let env_add_path = arch_spec
             .and_then(|a| a.env_add_path.as_ref())
             .or(self.env_add_path.as_ref())
@@ -474,6 +521,7 @@ impl Manifest {
                 .unwrap_or_default(),
             downloads,
             bins,
+            shortcuts,
             env_add_path,
             env_set,
             persist,

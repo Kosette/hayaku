@@ -81,6 +81,10 @@ windows-sys = { version = "0.101", features = [
   "Win32_UI_WindowsAndMessaging",
   "Win32_Storage_FileSystem",
 ] }
+windows = { version = "0.101", features = [
+  "Win32_System_Com",
+  "Win32_UI_Shell",
+] }
 
 [profile.release]
 opt-level = 3

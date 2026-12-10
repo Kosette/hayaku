@@ -123,3 +123,21 @@ pub async fn run_lifecycle_scripts(
     }
     imp::run_lifecycle_scripts(phase, scripts, ctx).await
 }
+
+/// Create a Start Menu shortcut (`.lnk` on Windows, metadata stub on Unix simulation).
+pub fn create_shortcut(
+    scoop_root: &Path,
+    global: bool,
+    name: &str,
+    target: &Path,
+    working_dir: &Path,
+    args: Option<&str>,
+    icon: Option<(&Path, i32)>,
+) -> Result<()> {
+    imp::create_shortcut(scoop_root, global, name, target, working_dir, args, icon)
+}
+
+/// Remove a Start Menu shortcut and prune empty parent subdirectories under `Scoop Apps`.
+pub fn remove_shortcut(scoop_root: &Path, global: bool, name: &str) -> Result<()> {
+    imp::remove_shortcut(scoop_root, global, name)
+}
