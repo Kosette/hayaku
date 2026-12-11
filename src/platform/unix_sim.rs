@@ -159,13 +159,18 @@ impl EnvBatchImpl {
     }
 
     pub fn commit(self) -> Result<()> {
+        let _ = self.commit_no_broadcast()?;
+        Ok(())
+    }
+
+    pub fn commit_no_broadcast(self) -> Result<bool> {
         if self.add_paths.is_empty()
             && self.remove_paths.is_empty()
             && self.add_psmodule_paths.is_empty()
             && self.set_vars.is_empty()
             && self.remove_vars.is_empty()
         {
-            return Ok(());
+            return Ok(false);
         }
 
         if let Some(parent) = self.state_file.parent() {
@@ -183,10 +188,16 @@ impl EnvBatchImpl {
         for rm in &self.remove_paths {
             state.path.retain(|p| p != rm);
         }
+        // Prepend new entries in declared order (matching Windows/Scoop behavior)
+        let mut to_prepend: Vec<String> = Vec::new();
         for add in &self.add_paths {
-            if !state.path.iter().any(|p| p == add) {
-                state.path.push(add.clone());
+            if !state.path.iter().any(|p| p == add) && !to_prepend.iter().any(|p| p == add) {
+                to_prepend.push(add.clone());
             }
+        }
+        if !to_prepend.is_empty() {
+            to_prepend.append(&mut state.path);
+            state.path = to_prepend;
         }
         for k in self.remove_vars {
             state.vars.remove(&k);
@@ -201,10 +212,15 @@ impl EnvBatchImpl {
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_string)
                 .collect();
+            let mut prepend_ps: Vec<String> = Vec::new();
             for add in &self.add_psmodule_paths {
-                if !entries.iter().any(|p| p == add) {
-                    entries.push(add.clone());
+                if !entries.iter().any(|p| p == add) && !prepend_ps.iter().any(|p| p == add) {
+                    prepend_ps.push(add.clone());
                 }
+            }
+            if !prepend_ps.is_empty() {
+                prepend_ps.append(&mut entries);
+                entries = prepend_ps;
             }
             state
                 .vars
@@ -219,9 +235,11 @@ impl EnvBatchImpl {
         fs::write(&tmp, serialized).map_err(|e| HayakuError::io_path(&tmp, e))?;
         fs::rename(&tmp, &self.state_file)
             .map_err(|e| HayakuError::io_path(&self.state_file, e))?;
-        Ok(())
+        Ok(true)
     }
 }
+
+pub fn broadcast_env_change() {}
 
 pub async fn run_lifecycle_scripts(
     phase: &str,
@@ -238,9 +256,15 @@ pub async fn run_lifecycle_scripts(
         .append(true)
         .open(&log_path)
         .map_err(|e| HayakuError::io_path(&log_path, e))?;
+    let env_summary = ctx
+        .extra_env
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",");
     writeln!(
         f,
-        "phase={phase} cmd={} app={} version={} dir={} scripts={}",
+        "phase={phase} cmd={} app={} version={} dir={} env=[{env_summary}] scripts={}",
         ctx.cmd,
         ctx.app,
         ctx.version,

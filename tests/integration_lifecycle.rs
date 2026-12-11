@@ -92,12 +92,27 @@ async fn test_install_zip_extract_dir_shims_env_hooks_and_cache_hit() {
             .iter()
             .any(|v| v.as_str().unwrap().ends_with("apps/hello/current/bin"))
     );
+    assert!(
+        sim_env["path"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap().ends_with("/shims")),
+        "expected shims dir to be added to PATH, got: {:?}",
+        sim_env["path"]
+    );
     assert!(sim_env["vars"]["HELLO_HOME"].is_string());
 
-    // Verify hooks ran with cmd=install
+    // Verify hooks ran with cmd=install, and post_install already sees HELLO_HOME from env_set
     let hooks_log = fs::read_to_string(env.root.join(".sim_hooks.log")).unwrap();
     assert!(hooks_log.contains("phase=pre_install cmd=install app=hello"));
     assert!(hooks_log.contains("phase=post_install cmd=install app=hello"));
+    assert!(
+        hooks_log
+            .lines()
+            .any(|l| l.contains("phase=post_install") && l.contains("HELLO_HOME=")),
+        "expected post_install to receive HELLO_HOME in process env, got: {hooks_log}"
+    );
 
     // Modify persisted file through current/data
     fs::write(current.join("data/user.txt"), "precious-user-state").unwrap();
@@ -440,9 +455,18 @@ async fn test_uninstall_global_app_without_global_flag_cleans_global_env_and_sho
         global_env_after["vars"].get("GTOOL_HOME").is_none(),
         "GTOOL_HOME must be removed from global env"
     );
+    let global_paths = global_env_after["path"].as_array().unwrap();
     assert!(
-        global_env_after["path"].as_array().unwrap().is_empty(),
-        "global PATH entry must be removed"
+        !global_paths
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("apps/gtool")),
+        "global app PATH entry must be removed, got: {global_paths:?}"
+    );
+    assert!(
+        global_paths
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").ends_with("/shims")),
+        "shared global shims PATH entry should be preserved, got: {global_paths:?}"
     );
 }
 
@@ -861,4 +885,30 @@ async fn test_security_hardening_and_range_fallback() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(env.root.join("apps/local-pkg/current/a.sh").is_file());
+
+    // 7. Unsafe relative shortcut target traversal (`../../evil.exe`) must be rejected
+    env.write_manifest(
+        "main",
+        "bad-shortcut",
+        &format!(
+            r#"{{"version":"1.0.0","url":"{}","hash":"sha256:{ok_hash}","shortcuts":[["../../evil.exe","Evil"]]}}"#,
+            server.url("/ok.zip")
+        ),
+    );
+    let out = env.run_hk(&["install", "bad-shortcut"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unsafe shortcut target"),
+        "expected unsafe shortcut target rejection, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 8. `hk bucket add` must reject repo URLs starting with `-` (git clone flag injection)
+    let out = env.run_hk(&["bucket", "add", "evilb", "--", "--upload-pack=id"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("invalid git repository URL"),
+        "expected git URL flag rejection, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

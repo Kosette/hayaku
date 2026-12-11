@@ -104,7 +104,12 @@ pub fn extract_archive(
             norm_prefix.as_deref(),
         )
     } else if lower.ends_with(".7z") {
-        extract_7z(archive_path, &target_dir, norm_prefix.as_deref())
+        extract_7z(
+            archive_path,
+            &target_dir,
+            norm_prefix.as_deref(),
+            opts.shim_dirs,
+        )
     } else if lower.ends_with(".msi") {
         extract_msi(archive_path, &target_dir, norm_prefix.as_deref())
     } else if let Some(out_name) = strip_single_file_comp_ext(logical_filename, &lower) {
@@ -199,13 +204,27 @@ fn extract_innosetup(
     extract_prefix: Option<&str>,
     shim_dirs: &[PathBuf],
 ) -> Result<()> {
-    let Some(innounp) = find_innounp(shim_dirs) else {
+    let names: &[&str] = if cfg!(windows) {
+        &["innounp.exe", "innounp-unicode.exe"]
+    } else {
+        &["innounp", "innounp-unicode"]
+    };
+    let Some(innounp) = find_external_tool(shim_dirs, names) else {
         return Err(HayakuError::Extract {
             archive: archive_path.display().to_string(),
             message: "InnoSetup extraction requires 'innounp' (install via: hk install innounp)"
                 .into(),
         });
     };
+
+    if let Some(p) = extract_prefix
+        && (p.split('/').any(|seg| seg == "..") || p.chars().any(|c| c.is_control()))
+    {
+        return Err(HayakuError::Extract {
+            archive: archive_path.display().to_string(),
+            message: format!("unsafe extract_dir '{p}' for InnoSetup archive"),
+        });
+    }
 
     let inno_dir = match extract_prefix {
         Some(p) if p.starts_with('{') => p.replace('/', "\\"),
@@ -242,13 +261,7 @@ fn extract_innosetup(
     Ok(())
 }
 
-fn find_innounp(shim_dirs: &[PathBuf]) -> Option<PathBuf> {
-    let names: &[&str] = if cfg!(windows) {
-        &["innounp.exe", "innounp-unicode.exe"]
-    } else {
-        &["innounp", "innounp-unicode"]
-    };
-
+fn find_external_tool(shim_dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
     for dir in shim_dirs {
         for name in names {
             let candidate = dir.join(name);
@@ -437,7 +450,12 @@ fn extract_tar_reader<R: io::Read>(
     Ok(())
 }
 
-fn extract_7z(archive_path: &Path, dest_dir: &Path, extract_prefix: Option<&str>) -> Result<()> {
+fn extract_7z(
+    archive_path: &Path,
+    dest_dir: &Path,
+    extract_prefix: Option<&str>,
+    shim_dirs: &[PathBuf],
+) -> Result<()> {
     let work_dir = if extract_prefix.is_some() {
         dest_dir.join(format!(".extract_staging.{}", unique_temp_suffix()))
     } else {
@@ -447,13 +465,23 @@ fn extract_7z(archive_path: &Path, dest_dir: &Path, extract_prefix: Option<&str>
 
     let native_res = sevenz_rust2::decompress_file(archive_path, &work_dir);
     if let Err(native_err) = native_res {
-        // Fallback to external `7z` binary if installed (handles encrypted / exotic filters)
-        let status = std::process::Command::new("7z")
+        // Fallback to external `7z` binary (in Scoop shims or PATH) if installed
+        let tool_names: &[&str] = if cfg!(windows) {
+            &["7z.exe", "7za.exe"]
+        } else {
+            &["7z", "7za"]
+        };
+        let seven_z =
+            find_external_tool(shim_dirs, tool_names).unwrap_or_else(|| PathBuf::from("7z"));
+        let status = std::process::Command::new(&seven_z)
             .arg("x")
             .arg("-y")
+            .arg("-bd")
+            .arg("-p")
             .arg("-snl")
             .arg(format!("-o{}", work_dir.display()))
             .arg(archive_path)
+            .stdin(std::process::Stdio::null())
             .output();
         match status {
             Ok(out) if out.status.success() => {}
@@ -566,6 +594,7 @@ fn extract_msi(archive_path: &Path, dest_dir: &Path, extract_prefix: Option<&str
                 "/qn",
                 &format!("TARGETDIR={}", work_dir.display()),
             ])
+            .stdin(std::process::Stdio::null())
             .status()
             .map_err(|e| {
                 if extract_prefix.is_some() {

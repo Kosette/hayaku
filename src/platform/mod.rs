@@ -31,6 +31,10 @@ pub struct ScriptContext {
     pub cfg_path: PathBuf,
     pub manifest_path: Option<PathBuf>,
     pub fname: Option<String>,
+    /// Environment variables set by this app or its dependencies that must be visible immediately.
+    pub extra_env: Vec<(String, String)>,
+    /// PATH entries added by this app or its dependencies to prepend to child process PATH.
+    pub extra_paths: Vec<PathBuf>,
 }
 
 /// Detect the default Scoop architecture string for the current host.
@@ -121,6 +125,17 @@ impl EnvBatch {
     pub fn commit(self) -> Result<()> {
         self.inner.commit()
     }
+
+    /// Commit environment mutations to persistent storage without broadcasting `WM_SETTINGCHANGE`.
+    /// Returns `true` if any value changed; caller should call `broadcast_env_change()` once afterward.
+    pub fn commit_no_broadcast(self) -> Result<bool> {
+        self.inner.commit_no_broadcast()
+    }
+}
+
+/// Broadcast a single `WM_SETTINGCHANGE` ("Environment") notification on Windows (no-op on Unix).
+pub fn broadcast_env_change() {
+    imp::broadcast_env_change();
 }
 
 /// Run manifest PowerShell lifecycle scripts (`pre_install`, `post_install`, `installer`, etc.).

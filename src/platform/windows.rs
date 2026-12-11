@@ -250,27 +250,39 @@ impl EnvBatchImpl {
     }
 
     pub fn commit(self) -> Result<()> {
+        if self.commit_no_broadcast()? {
+            broadcast_env_change();
+        }
+        Ok(())
+    }
+
+    pub fn commit_no_broadcast(self) -> Result<bool> {
         if self.add_paths.is_empty()
             && self.remove_paths.is_empty()
             && self.add_psmodule_paths.is_empty()
             && self.set_vars.is_empty()
             && self.remove_vars.is_empty()
         {
-            return Ok(());
+            return Ok(false);
         }
 
-        let (root_hive, subkey) = if self.global {
-            (
-                HKEY_LOCAL_MACHINE,
-                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-            )
+        let env_key = if self.global {
+            RegKey::predef(HKEY_LOCAL_MACHINE)
+                .open_subkey_with_flags(
+                    r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+                    KEY_READ | KEY_WRITE,
+                )
+                .map_err(|e| {
+                    HayakuError::Platform(format!("failed to open machine registry env key: {e}"))
+                })?
         } else {
-            (HKEY_CURRENT_USER, "Environment")
+            let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+                .create_subkey("Environment")
+                .map_err(|e| {
+                    HayakuError::Platform(format!("failed to open user registry env key: {e}"))
+                })?;
+            key
         };
-
-        let env_key = RegKey::predef(root_hive)
-            .open_subkey_with_flags(subkey, KEY_READ | KEY_WRITE)
-            .map_err(|e| HayakuError::Platform(format!("failed to open registry env key: {e}")))?;
 
         let mut changed = false;
 
@@ -292,12 +304,20 @@ impl EnvBatchImpl {
                 }
             }
 
+            // Prepend new entries in declared order (matching original Scoop's Add-Path behavior)
+            let mut to_prepend: Vec<String> = Vec::new();
             for add in &self.add_paths {
                 let norm = normalize_win_path(add);
-                if !entries.iter().any(|e| normalize_win_path(e) == norm) {
-                    entries.push(add.clone());
-                    path_changed = true;
+                if !entries.iter().any(|e| normalize_win_path(e) == norm)
+                    && !to_prepend.iter().any(|e| normalize_win_path(e) == norm)
+                {
+                    to_prepend.push(add.clone());
                 }
+            }
+            if !to_prepend.is_empty() {
+                to_prepend.append(&mut entries);
+                entries = to_prepend;
+                path_changed = true;
             }
 
             if path_changed {
@@ -314,18 +334,20 @@ impl EnvBatchImpl {
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| s.to_string())
                 .collect();
-            let mut psmod_changed = false;
+            let mut to_prepend: Vec<String> = Vec::new();
 
             for add in &self.add_psmodule_paths {
                 let norm = normalize_win_path(add);
-                if !entries.iter().any(|e| normalize_win_path(e) == norm) {
-                    entries.push(add.clone());
-                    psmod_changed = true;
+                if !entries.iter().any(|e| normalize_win_path(e) == norm)
+                    && !to_prepend.iter().any(|e| normalize_win_path(e) == norm)
+                {
+                    to_prepend.push(add.clone());
                 }
             }
 
-            if psmod_changed {
-                let joined = entries.join(";");
+            if !to_prepend.is_empty() {
+                to_prepend.append(&mut entries);
+                let joined = to_prepend.join(";");
                 write_reg_string_preserving_type(&env_key, "PSModulePath", &joined)?;
                 changed = true;
             }
@@ -338,16 +360,11 @@ impl EnvBatchImpl {
         }
 
         for (k, v) in self.set_vars {
-            env_key
-                .set_value(&k, &v)
-                .map_err(|e| HayakuError::Platform(format!("failed to set env {k}: {e}")))?;
+            write_reg_string_preserving_type(&env_key, &k, &v)?;
             changed = true;
         }
 
-        if changed {
-            broadcast_env_change();
-        }
-        Ok(())
+        Ok(changed)
     }
 }
 
@@ -381,7 +398,7 @@ fn normalize_win_path(p: &str) -> String {
     p.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase()
 }
 
-fn broadcast_env_change() {
+pub fn broadcast_env_change() {
     let wide: Vec<u16> = std::ffi::OsStr::new("Environment")
         .encode_wide()
         .chain(std::iter::once(0))
@@ -408,6 +425,235 @@ impl Drop for TempScriptGuard {
     }
 }
 
+/// Built-in Scoop-compatible PowerShell helper functions injected into manifest lifecycle scripts
+/// (`pre_install`, `post_install`, `pre_uninstall`, `post_uninstall`, `installer.script`, `uninstaller.script`).
+/// Compatible with both Windows PowerShell 5.1 and PowerShell 7+ (`pwsh`).
+const SCOOP_PS_HELPERS: &str = r#"
+function ensure($d) { if ($d -and !(Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }; return $d }
+function info($msg) { Write-Host "INFO  $msg" }
+function warn($msg) { Write-Host "WARN  $msg" -ForegroundColor Yellow }
+function error($msg) { Write-Host "ERROR $msg" -ForegroundColor Red }
+function success($msg) { Write-Host $msg -ForegroundColor Green }
+function bucketsdir() { return $bucketsdir }
+function appdir($name, $g) { $base = if ($g) { $globaldir } else { $scoopdir }; return (Join-Path (Join-Path $base 'apps') $name) }
+function persistdir($name, $g) { $base = if ($g) { $globaldir } else { $scoopdir }; return (Join-Path (Join-Path $base 'persist') $name) }
+function shimdir($g) { $base = if ($g) { $globaldir } else { $scoopdir }; return (Join-Path $base 'shims') }
+function versiondir($name, $ver, $g) { return (Join-Path (appdir $name $g) $ver) }
+function installed($name, $g) {
+    if ($null -eq $g) {
+        return (Test-Path -LiteralPath (Join-Path (appdir $name $false) 'current')) -or (Test-Path -LiteralPath (Join-Path (appdir $name $true) 'current'))
+    }
+    return (Test-Path -LiteralPath (Join-Path (appdir $name ([bool]$g)) 'current'))
+}
+function fname($path) { return [System.IO.Path]::GetFileName($path) }
+function is_admin() {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $p = New-Object Security.Principal.WindowsPrincipal($id)
+    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+function _hk_open_env_key([bool]$Global, [bool]$Writable) {
+    if ($Global) {
+        return [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $Writable)
+    }
+    if ($Writable) {
+        return [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    }
+    return [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
+}
+function _hk_broadcast_env() {
+    try {
+        if (-not ('Hayaku.NativeEnv' -as [type])) {
+            Add-Type -Namespace 'Hayaku' -Name 'NativeEnv' -MemberDefinition '[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);' -ErrorAction SilentlyContinue | Out-Null
+        }
+        $res = [UIntPtr]::Zero
+        [void][Hayaku.NativeEnv]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 0x0002, 2000, [ref]$res)
+    } catch {}
+}
+function _hk_norm_path([string]$p) {
+    if ([string]::IsNullOrWhiteSpace($p)) { return '' }
+    return $p.Trim().TrimEnd('\', '/').ToLowerInvariant()
+}
+function Get-EnvVar {
+    param([string]$Name, [switch]$Global)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $null }
+    $key = _hk_open_env_key ([bool]$Global) $false
+    if ($null -eq $key) { return $null }
+    try {
+        return $key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    } finally {
+        $key.Close()
+    }
+}
+function Set-EnvVar {
+    param([string]$Name, [string]$Value, [switch]$Global)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return }
+    $key = _hk_open_env_key ([bool]$Global) $true
+    if ($null -eq $key) { return }
+    try {
+        if ([string]::IsNullOrEmpty($Value)) {
+            if ($null -ne $key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)) {
+                $key.DeleteValue($Name, $false)
+            }
+            if ($Name -ine 'PATH') {
+                [Environment]::SetEnvironmentVariable($Name, $null, [EnvironmentVariableTarget]::Process)
+            }
+        } else {
+            $existingKind = $null
+            try { $existingKind = $key.GetValueKind($Name) } catch {}
+            $kind = if ($existingKind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString -or $Value.Contains('%')) {
+                [Microsoft.Win32.RegistryValueKind]::ExpandString
+            } else {
+                [Microsoft.Win32.RegistryValueKind]::String
+            }
+            $key.SetValue($Name, $Value, $kind)
+            if ($Name -ine 'PATH') {
+                [Environment]::SetEnvironmentVariable($Name, [Environment]::ExpandEnvironmentVariables($Value), [EnvironmentVariableTarget]::Process)
+            }
+        }
+    } finally {
+        $key.Close()
+    }
+    _hk_broadcast_env
+}
+function Add-Path {
+    param(
+        [string[]]$Path,
+        [string]$TargetEnvVar = 'PATH',
+        [switch]$Global,
+        [switch]$Force,
+        [switch]$Quiet
+    )
+    if ($null -eq $Path -or $Path.Count -eq 0) { return }
+    $regName = if ($TargetEnvVar -ieq 'PATH') { 'Path' } else { $TargetEnvVar }
+    $cur = Get-EnvVar -Name $regName -Global:$Global
+    $entries = [System.Collections.Generic.List[string]]::new()
+    if (-not [string]::IsNullOrEmpty($cur)) {
+        foreach ($e in ($cur -split ';')) {
+            if (-not [string]::IsNullOrWhiteSpace($e)) { [void]$entries.Add($e) }
+        }
+    }
+    $toPrepend = [System.Collections.Generic.List[string]]::new()
+    foreach ($raw in $Path) {
+        if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+        $item = $raw.Trim()
+        if (-not $Force -and -not (Test-Path -LiteralPath $item)) { continue }
+        $norm = _hk_norm_path $item
+        $exists = $false
+        foreach ($e in $entries) {
+            if ((_hk_norm_path $e) -eq $norm) { $exists = $true; break }
+        }
+        if (-not $exists) {
+            foreach ($e in $toPrepend) {
+                if ((_hk_norm_path $e) -eq $norm) { $exists = $true; break }
+            }
+        }
+        if (-not $exists) {
+            [void]$toPrepend.Add($item)
+            if (-not $Quiet) { info "Adding $item to your path." }
+        }
+    }
+    if ($toPrepend.Count -gt 0) {
+        $merged = [System.Collections.Generic.List[string]]::new()
+        foreach ($p in $toPrepend) { [void]$merged.Add($p) }
+        foreach ($e in $entries) { [void]$merged.Add($e) }
+        Set-EnvVar -Name $regName -Value ($merged -join ';') -Global:$Global
+        # Incrementally prepend to current process env without wiping parent shell's temporary PATH entries
+        $procCur = [Environment]::GetEnvironmentVariable($TargetEnvVar, [EnvironmentVariableTarget]::Process)
+        $procList = [System.Collections.Generic.List[string]]::new()
+        foreach ($p in $toPrepend) { [void]$procList.Add([Environment]::ExpandEnvironmentVariables($p)) }
+        if (-not [string]::IsNullOrEmpty($procCur)) {
+            foreach ($e in ($procCur -split ';')) {
+                if ([string]::IsNullOrWhiteSpace($e)) { continue }
+                $en = _hk_norm_path $e
+                $dup = $false
+                foreach ($p in $procList) { if ((_hk_norm_path $p) -eq $en) { $dup = $true; break } }
+                if (-not $dup) { [void]$procList.Add($e) }
+            }
+        }
+        [Environment]::SetEnvironmentVariable($TargetEnvVar, ($procList -join ';'), [EnvironmentVariableTarget]::Process)
+    }
+}
+function Remove-Path {
+    param(
+        [string[]]$Path,
+        [string]$TargetEnvVar = 'PATH',
+        [switch]$Global,
+        [switch]$Force,
+        [switch]$Quiet
+    )
+    if ($null -eq $Path -or $Path.Count -eq 0) { return }
+    $regName = if ($TargetEnvVar -ieq 'PATH') { 'Path' } else { $TargetEnvVar }
+    $targets = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($raw in $Path) {
+        $n = _hk_norm_path $raw
+        if (-not [string]::IsNullOrEmpty($n)) { [void]$targets.Add($n) }
+    }
+    $cur = Get-EnvVar -Name $regName -Global:$Global
+    if (-not [string]::IsNullOrEmpty($cur)) {
+        $kept = [System.Collections.Generic.List[string]]::new()
+        $changed = $false
+        foreach ($e in ($cur -split ';')) {
+            if ([string]::IsNullOrWhiteSpace($e)) { continue }
+            if ($targets.Contains((_hk_norm_path $e))) {
+                $changed = $true
+                if (-not $Quiet) { info "Removing $e from your path." }
+            } else {
+                [void]$kept.Add($e)
+            }
+        }
+        if ($changed) {
+            Set-EnvVar -Name $regName -Value ($kept -join ';') -Global:$Global
+        }
+    }
+    # Incrementally remove from current process env without wiping unrelated entries
+    $procCur = [Environment]::GetEnvironmentVariable($TargetEnvVar, [EnvironmentVariableTarget]::Process)
+    if (-not [string]::IsNullOrEmpty($procCur)) {
+        $procKept = [System.Collections.Generic.List[string]]::new()
+        $procChanged = $false
+        foreach ($e in ($procCur -split ';')) {
+            if ([string]::IsNullOrWhiteSpace($e)) { continue }
+            if ($targets.Contains((_hk_norm_path $e))) {
+                $procChanged = $true
+            } else {
+                [void]$procKept.Add($e)
+            }
+        }
+        if ($procChanged) {
+            [Environment]::SetEnvironmentVariable($TargetEnvVar, ($procKept -join ';'), [EnvironmentVariableTarget]::Process)
+        }
+    }
+}
+function env_add_path($manifest, $dir, $global, $arch) {
+    if ($manifest -and $manifest.env_add_path) {
+        foreach ($p in @($manifest.env_add_path)) {
+            Add-Path -Path (Join-Path $dir $p) -Global:$global -Force
+        }
+    }
+}
+function env_rm_path($manifest, $dir, $global, $arch) {
+    if ($manifest -and $manifest.env_add_path) {
+        foreach ($p in @($manifest.env_add_path)) {
+            Remove-Path -Path (Join-Path $dir $p) -Global:$global -Force
+        }
+    }
+}
+"#;
+
+fn apply_script_process_env(cmd: &mut tokio::process::Command, ctx: &ScriptContext) {
+    for (k, v) in &ctx.extra_env {
+        cmd.env(k, v);
+    }
+    if !ctx.extra_paths.is_empty() {
+        let mut combined: Vec<PathBuf> = ctx.extra_paths.clone();
+        if let Some(existing) = std::env::var_os("PATH") {
+            combined.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(combined) {
+            cmd.env("PATH", joined);
+        }
+    }
+}
+
 pub async fn run_lifecycle_scripts(
     phase: &str,
     scripts: &[String],
@@ -428,8 +674,8 @@ pub async fn run_lifecycle_scripts(
         ctx.scoop_dir.join("modules")
     };
 
-    // 注入 Scoop 标准变量 + 高频轻量辅助函数（保持默认 ErrorActionPreference=Continue 以兼容现有清单）
-    let prelude = format!(
+    // 注入 Scoop 标准变量 + 常用辅助函数（保持默认 ErrorActionPreference=Continue 以兼容现有清单）
+    let vars_prelude = format!(
         r#"$app = '{app}'
 $version = '{version}'
 $bucket = '{bucket}'
@@ -453,19 +699,6 @@ foreach ($mfp in @('{manifest_path}', (Join-Path $dir 'scoop-manifest.json'), (J
         break
     }}
 }}
-function ensure($d) {{ if ($d -and !(Test-Path -LiteralPath $d)) {{ New-Item -ItemType Directory -Path $d -Force | Out-Null }}; return $d }}
-function info($msg) {{ Write-Host "INFO  $msg" }}
-function warn($msg) {{ Write-Host "WARN  $msg" -ForegroundColor Yellow }}
-function error($msg) {{ Write-Host "ERROR $msg" -ForegroundColor Red }}
-function success($msg) {{ Write-Host $msg -ForegroundColor Green }}
-function bucketsdir() {{ return $bucketsdir }}
-function appdir($name, $g) {{ $base = if ($g) {{ $globaldir }} else {{ $scoopdir }}; return (Join-Path (Join-Path $base 'apps') $name) }}
-function persistdir($name, $g) {{ $base = if ($g) {{ $globaldir }} else {{ $scoopdir }}; return (Join-Path (Join-Path $base 'persist') $name) }}
-function is_admin() {{
-    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $p = New-Object Security.Principal.WindowsPrincipal($id)
-    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-}}
 "#,
         app = ps_escape(&ctx.app),
         version = ps_escape(&ctx.version),
@@ -487,7 +720,10 @@ function is_admin() {{
     );
 
     // 显式写入 UTF-8 BOM，避免 Windows PowerShell 5.1 按系统 ANSI 编码读取导致中文路径乱码
-    let body = format!("\u{feff}{prelude}\n{}\n", scripts.join("\n"));
+    let body = format!(
+        "\u{feff}{vars_prelude}{SCOOP_PS_HELPERS}\n{}\n",
+        scripts.join("\n")
+    );
 
     let script_path = std::env::temp_dir().join(format!(
         "hk-{phase}-{}.ps1",
@@ -512,17 +748,17 @@ function is_admin() {{
         Path::new(".")
     };
 
-    let status = tokio::process::Command::new(&shell)
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+    let mut cmd = tokio::process::Command::new(&shell);
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script_path)
         .current_dir(work_dir)
-        .stdin(std::process::Stdio::null())
-        .status()
-        .await
-        .map_err(|e| HayakuError::ExternalTool {
-            tool: shell.display().to_string(),
-            message: format!("failed to run {phase} script: {e}"),
-        })?;
+        .stdin(std::process::Stdio::null());
+    apply_script_process_env(&mut cmd, ctx);
+
+    let status = cmd.status().await.map_err(|e| HayakuError::ExternalTool {
+        tool: shell.display().to_string(),
+        message: format!("failed to run {phase} script: {e}"),
+    })?;
 
     if !status.success() {
         return Err(HayakuError::ExternalTool {
@@ -538,7 +774,7 @@ pub async fn run_installer_file(
     file_path: &Path,
     args: &[String],
     work_dir: &Path,
-    _ctx: &ScriptContext,
+    ctx: &ScriptContext,
 ) -> Result<()> {
     let ext = file_path
         .extension()
@@ -568,15 +804,13 @@ pub async fn run_installer_file(
         Path::new(".")
     };
 
-    let status = cmd
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .status()
-        .await
-        .map_err(|e| HayakuError::ExternalTool {
-            tool: tool_label.clone(),
-            message: format!("failed to launch {phase} file {:?}: {e}", file_path),
-        })?;
+    cmd.current_dir(cwd).stdin(std::process::Stdio::null());
+    apply_script_process_env(&mut cmd, ctx);
+
+    let status = cmd.status().await.map_err(|e| HayakuError::ExternalTool {
+        tool: tool_label.clone(),
+        message: format!("failed to launch {phase} file {:?}: {e}", file_path),
+    })?;
 
     if !status.success() {
         return Err(HayakuError::ExternalTool {

@@ -114,7 +114,16 @@ fn run_known() -> Result<()> {
 async fn run_add(paths: &ScoopPaths, name: &str, repo: Option<&str>, full: bool) -> Result<()> {
     let name = crate::core::fs_ops::validate_path_segment(name, "bucket name")?;
     let url = match repo {
-        Some(r) => r.to_string(),
+        Some(r) => {
+            let trimmed = r.trim();
+            if trimmed.is_empty() || trimmed.starts_with('-') {
+                return Err(HayakuError::Git {
+                    repo: r.to_string(),
+                    message: "invalid git repository URL".into(),
+                });
+            }
+            trimmed.to_string()
+        }
         None => lookup_known_bucket(name)
             .ok_or_else(|| HayakuError::UnknownBucket(name.to_string()))?
             .to_string(),
@@ -139,7 +148,11 @@ async fn run_add(paths: &ScoopPaths, name: &str, repo: Option<&str>, full: bool)
     if !full {
         cmd.arg("--depth=1");
     }
-    cmd.arg(&url).arg(&dest);
+    cmd.arg("--")
+        .arg(&url)
+        .arg(&dest)
+        .stdin(std::process::Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0");
 
     let output = cmd.output().await.map_err(|e| HayakuError::Git {
         repo: url.clone(),

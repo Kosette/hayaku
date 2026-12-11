@@ -89,6 +89,8 @@ pub async fn run(paths: &ScoopPaths, args: UninstallArgs) -> Result<()> {
             cfg_path: paths.config_path.clone(),
             manifest_path: manifest_path.is_file().then_some(manifest_path),
             fname: None,
+            extra_env: Vec::new(),
+            extra_paths: Vec::new(),
         };
 
         if let Some(ref res) = resolved {

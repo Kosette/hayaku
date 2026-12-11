@@ -42,7 +42,7 @@ Global flags: `--no-color`, `-j / --jobs <N>`.
 
 - **Unimplemented Scoop subcommands**: Commands outside the 9 listed above (e.g., `cleanup`, `cache`, `config`, `hold`/`unhold`, `reset`, `which`, `export`/`import`, `checkup`, `shim`) are not implemented and return an error rather than invoking `scoop`.
 - **Version pinning (`app@version`)**: The syntax is parsed, but installing historical versions from Git history is not yet implemented.
-- **PowerShell lifecycle scripts**: Scripts receive standard Scoop variables and common helper functions (`ensure`, `info`, `warn`, `error`, `success`, `bucketsdir`, `appdir`, `persistdir`, `is_admin`). Manifests calling internal Scoop PowerShell functions outside this set may fail and can be skipped with `--no-scripts`.
+- **PowerShell lifecycle scripts**: Scripts receive standard Scoop variables and common helper functions (`Add-Path`, `Remove-Path`, `Get-EnvVar`, `Set-EnvVar`, `env_add_path`, `env_rm_path`, `ensure`, `info`, `warn`, `error`, `success`, `bucketsdir`, `appdir`, `persistdir`, `shimdir`, `versiondir`, `installed`, `fname`, `is_admin`). Manifests calling internal Scoop PowerShell functions outside this set may fail and can be skipped with `--no-scripts`.
 - **Install metadata filenames**: `hk` writes `scoop-manifest.json` and `scoop-install.json` (and reads both `scoop-*.json` and Scoop's `manifest.json`/`install.json`).
 - **`hk status`**: Always compares against local buckets (`--local` is accepted for CLI compatibility).
 

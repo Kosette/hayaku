@@ -263,6 +263,8 @@ async fn sync_single_bucket(
         .arg("-C")
         .arg(&bdir)
         .args(["pull", "--ff-only", "--quiet"])
+        .stdin(std::process::Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
         .output();
 
     let out = tokio::select! {

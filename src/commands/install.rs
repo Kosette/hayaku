@@ -3,6 +3,7 @@ use indicatif::{MultiProgress, ProgressBar};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Semaphore, watch};
 use tokio_util::sync::CancellationToken;
@@ -42,13 +43,52 @@ pub struct PipelineOptions {
     pub chunks: usize,
 }
 
+/// Accumulated in-process env updates from completed apps in the current plan,
+/// propagated immediately to `post_install` and downstream dependent app scripts.
 #[derive(Debug, Default)]
-struct PendingEnvChanges {
-    add_paths: Vec<PathBuf>,
-    remove_paths: Vec<PathBuf>,
-    add_psmodule_paths: Vec<PathBuf>,
-    set_vars: Vec<(String, String)>,
-    remove_vars: Vec<String>,
+struct LiveProcessEnv {
+    paths: Vec<PathBuf>,
+    vars: BTreeMap<String, String>,
+}
+
+/// Shared synchronization state for side-effecting scripts and environment mutations.
+struct SharedEnvSync {
+    /// Serializes lifecycle scripts and Registry read-modify-write commits across concurrent apps.
+    script_lock: tokio::sync::Mutex<()>,
+    live_env: Mutex<LiveProcessEnv>,
+    dirty: AtomicBool,
+}
+
+impl SharedEnvSync {
+    fn new() -> Self {
+        Self {
+            script_lock: tokio::sync::Mutex::new(()),
+            live_env: Mutex::new(LiveProcessEnv::default()),
+            dirty: AtomicBool::new(false),
+        }
+    }
+
+    fn snapshot(&self) -> (Vec<(String, String)>, Vec<PathBuf>) {
+        let guard = self.live_env.lock().unwrap();
+        let vars = guard
+            .vars
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        (vars, guard.paths.clone())
+    }
+
+    fn record(&self, added_paths: &[PathBuf], set_vars: &[(String, String)]) {
+        let mut guard = self.live_env.lock().unwrap();
+        for p in added_paths.iter().rev() {
+            if !guard.paths.contains(p) {
+                guard.paths.insert(0, p.clone());
+            }
+        }
+        for (k, v) in set_vars {
+            guard.vars.insert(k.clone(), v.clone());
+        }
+    }
 }
 
 struct NodeOutput {
@@ -59,6 +99,18 @@ struct NodeOutput {
 
 /// RAII guard ensuring an indicatif spinner is always cleared even on early `?` returns.
 struct SpinnerGuard(ProgressBar);
+
+impl SpinnerGuard {
+    /// Clear the spinner line before launching an external script so stdout/stderr stay clean.
+    fn pause(&mut self) {
+        self.0.finish_and_clear();
+    }
+
+    /// Re-attach a fresh spinner to `mp` after an external script completes.
+    fn resume(&mut self, mp: &MultiProgress, app: &str, msg: &str) {
+        self.0 = ui::make_spinner(mp, app, msg);
+    }
+}
 
 impl Drop for SpinnerGuard {
     fn drop(&mut self) {
@@ -99,9 +151,9 @@ pub async fn run(paths: &ScoopPaths, args: InstallArgs, cancel: CancellationToke
 /// - **Stage 1 (Network)**: All apps begin downloading & verifying hashes concurrently immediately
 ///   (bounded by `paths.max_jobs` semaphore), overlapping network I/O across dependency levels.
 /// - **Stage 2 (Extract)**: Offloaded to `spawn_blocking` thread pool as soon as downloads complete.
-/// - **Stage 3 (Activate)**: Waits for each node's `deps` watch channels, then atomically links
-///   persist data, swaps `current`, creates shims, and runs lifecycle scripts.
-/// - **Stage 4 (Env)**: Commits all PATH / env_set mutations in one single batch.
+/// - **Stage 3 (Activate)**: Waits for each node's `deps` watch channels, atomically links persist
+///   data, swaps `current`, creates shims/shortcuts, commits env before `post_install`, and runs hooks.
+/// - **Stage 4 (Broadcast)**: Broadcasts `WM_SETTINGCHANGE` once after all nodes complete.
 pub async fn execute_plan(
     paths: &ScoopPaths,
     plan: InstallPlan,
@@ -115,7 +167,7 @@ pub async fn execute_plan(
     let client = Arc::new(build_http_client(paths)?);
     let mp = Arc::new(ui::create_multi_progress(opts.quiet));
     let dl_sem = Arc::new(Semaphore::new(paths.max_jobs));
-    let env_changes = Arc::new(Mutex::new(PendingEnvChanges::default()));
+    let env_sync = Arc::new(SharedEnvSync::new());
 
     // Create per-node completion watch channels for event-driven DAG scheduling
     let mut senders: HashMap<String, watch::Sender<Option<bool>>> = HashMap::new();
@@ -142,13 +194,13 @@ pub async fn execute_plan(
         let client_c = Arc::clone(&client);
         let mp_c = Arc::clone(&mp);
         let dl_sem_c = Arc::clone(&dl_sem);
-        let env_c = Arc::clone(&env_changes);
+        let env_sync_c = Arc::clone(&env_sync);
         let opts_c = opts.clone();
         let cancel_c = cancel.clone();
 
         handles.push(tokio::spawn(async move {
             let res = install_single_node(
-                &paths_c, &client_c, node, dep_rxs, dl_sem_c, &mp_c, env_c, &opts_c, cancel_c,
+                &paths_c, &client_c, node, dep_rxs, dl_sem_c, &mp_c, env_sync_c, &opts_c, cancel_c,
             )
             .await;
             let _ = tx.send(Some(res.is_ok()));
@@ -184,26 +236,9 @@ pub async fn execute_plan(
         }
     }
 
-    // Commit all PATH / PSModulePath / environment variable changes in a SINGLE batched write
-    {
-        let pending = env_changes.lock().unwrap();
-        let mut batch = EnvBatch::new(paths.base_dir(opts.global), opts.global);
-        for rm in &pending.remove_paths {
-            batch.remove_path(rm);
-        }
-        for add in &pending.add_paths {
-            batch.add_path(add);
-        }
-        for mdir in &pending.add_psmodule_paths {
-            batch.add_psmodule_path(mdir);
-        }
-        for k in &pending.remove_vars {
-            batch.remove_var(k);
-        }
-        for (k, v) in &pending.set_vars {
-            batch.set_var(k, v);
-        }
-        batch.commit()?;
+    // Broadcast a single WM_SETTINGCHANGE notification for all env changes committed above
+    if env_sync.dirty.load(Ordering::Relaxed) {
+        platform::broadcast_env_change();
     }
 
     if !opts.quiet {
@@ -270,7 +305,7 @@ async fn install_single_node(
     mut dep_rxs: Vec<(String, watch::Receiver<Option<bool>>)>,
     dl_sem: Arc<Semaphore>,
     mp: &MultiProgress,
-    env_changes: Arc<Mutex<PendingEnvChanges>>,
+    env_sync: Arc<SharedEnvSync>,
     opts: &PipelineOptions,
     cancel: CancellationToken,
 ) -> Result<Option<NodeOutput>> {
@@ -371,7 +406,7 @@ async fn install_single_node(
     }
 
     // STAGE 2: Offloaded parallel extraction into an isolated staging directory
-    let sp = SpinnerGuard(ui::make_spinner(
+    let mut sp = SpinnerGuard(ui::make_spinner(
         mp,
         &node.name,
         &format!("extracting {}...", node.resolved.version),
@@ -437,6 +472,9 @@ async fn install_single_node(
         && !opts.no_scripts
         && let Some(ref uninst) = old_m.uninstaller
     {
+        let _script_guard = env_sync.script_lock.lock().await;
+        sp.pause();
+        let (extra_env, extra_paths) = env_sync.snapshot();
         let old_ver_dir = paths.app_version_dir(&node.name, &old_inst.version, opts.global);
         let old_dir = if old_ver_dir.is_dir() {
             old_ver_dir
@@ -461,6 +499,8 @@ async fn install_single_node(
             cfg_path: paths.config_path.clone(),
             manifest_path: old_mpath.is_file().then(|| old_mpath.clone()),
             fname: None,
+            extra_env,
+            extra_paths,
         };
         let old_var_ctx =
             ScoopVarContext::from_paths(paths, &node.name, &old_inst.version, opts.global)
@@ -475,6 +515,7 @@ async fn install_single_node(
             false,
         )
         .await?;
+        sp.resume(mp, &node.name, "linking & configuring...");
     }
 
     // If target version dir already exists (--force reinstall), unlink persist safely then remove
@@ -500,6 +541,7 @@ async fn install_single_node(
     let current_dir = paths.app_current_dir(&node.name, opts.global);
     let last_fname = node.resolved.downloads.last().map(|d| d.filename.clone());
 
+    let (init_extra_env, init_extra_paths) = env_sync.snapshot();
     let script_ctx = ScriptContext {
         app: node.name.clone(),
         version: node.resolved.version.clone(),
@@ -521,30 +563,40 @@ async fn install_single_node(
         cfg_path: paths.config_path.clone(),
         manifest_path: Some(node.manifest_path.clone()),
         fname: last_fname.clone(),
+        extra_env: init_extra_env,
+        extra_paths: init_extra_paths,
     };
 
-    if !opts.no_scripts && !node.resolved.pre_install.is_empty() {
-        platform::run_lifecycle_scripts("pre_install", &node.resolved.pre_install, &script_ctx)
+    let has_pre_hooks = !opts.no_scripts
+        && (!node.resolved.pre_install.is_empty() || node.resolved.installer.is_some());
+    if has_pre_hooks {
+        let _script_guard = env_sync.script_lock.lock().await;
+        let (extra_env, extra_paths) = env_sync.snapshot();
+        let mut pre_ctx = script_ctx.clone();
+        pre_ctx.extra_env = extra_env;
+        pre_ctx.extra_paths = extra_paths;
+        sp.pause();
+        if !node.resolved.pre_install.is_empty() {
+            platform::run_lifecycle_scripts("pre_install", &node.resolved.pre_install, &pre_ctx)
+                .await?;
+        }
+        if let Some(ref inst_spec) = node.resolved.installer {
+            let inst_var_ctx =
+                ScoopVarContext::from_paths(paths, &node.name, &node.resolved.version, opts.global)
+                    .with_dir(version_dir.clone())
+                    .with_fname(last_fname)
+                    .with_arch(&node.resolved.architecture);
+            run_installer_spec(
+                "installer",
+                inst_spec,
+                &version_dir,
+                &inst_var_ctx,
+                &pre_ctx,
+                true,
+            )
             .await?;
-    }
-
-    if !opts.no_scripts
-        && let Some(ref inst_spec) = node.resolved.installer
-    {
-        let inst_var_ctx =
-            ScoopVarContext::from_paths(paths, &node.name, &node.resolved.version, opts.global)
-                .with_dir(version_dir.clone())
-                .with_fname(last_fname)
-                .with_arch(&node.resolved.architecture);
-        run_installer_spec(
-            "installer",
-            inst_spec,
-            &version_dir,
-            &inst_var_ctx,
-            &script_ctx,
-            true,
-        )
-        .await?;
+        }
+        sp.resume(mp, &node.name, "linking & configuring...");
     }
 
     // Write manifest.json and install.json into the new version directory
@@ -570,23 +622,12 @@ async fn install_single_node(
     // Atomically switch `current` junction/symlink
     swap_current_link(&app_dir, &version_dir)?;
 
-    // Remove previous version's shims/shortcuts/psmodule/env only after the new version is live
+    // Remove previous version's shims/shortcuts/psmodule only after the new version is live
     if let Some((_, _, ref old_m)) = old_manifest {
         let _ = remove_app_shims(paths, &old_m.bins, opts.global);
         let _ = remove_app_shortcuts(paths, &old_m.shortcuts, opts.global);
         if let Some(ref psm) = old_m.psmodule {
             let _ = remove_psmodule(paths, psm, opts.global);
-        }
-        let mut pending = env_changes.lock().unwrap();
-        for rel in &old_m.env_add_path {
-            if let Some(p) = resolve_env_path(&current_dir, rel) {
-                pending.remove_paths.push(p);
-            }
-        }
-        for k in old_m.env_set.keys() {
-            if !k.trim().is_empty() {
-                pending.remove_vars.push(k.clone());
-            }
         }
     }
 
@@ -611,41 +652,74 @@ async fn install_single_node(
     };
 
     let var_ctx =
-        ScoopVarContext::from_paths(paths, &node.name, &node.resolved.version, opts.global);
+        ScoopVarContext::from_paths(paths, &node.name, &node.resolved.version, opts.global)
+            .with_arch(&node.resolved.architecture);
     let expanded_notes = var_ctx.expand_lines(&node.resolved.notes);
 
-    // Queue batched PATH / PSModulePath / env_set updates
-    if !node.resolved.env_add_path.is_empty()
-        || !node.resolved.env_set.is_empty()
-        || psmodule_dir.is_some()
+    // Commit this app's PATH / shims / PSModulePath / env_set BEFORE `post_install` and downstream
+    // dependent apps run (matching Scoop's lifecycle order), serialized via `script_lock`.
+    // `WM_SETTINGCHANGE` broadcast is still coalesced to once at the end of `execute_plan`.
     {
-        let mut pending = env_changes.lock().unwrap();
+        let _script_guard = env_sync.script_lock.lock().await;
+        let mut batch = EnvBatch::new(paths.base_dir(opts.global), opts.global);
+        let mut added_paths: Vec<PathBuf> = Vec::new();
+        let mut set_vars: Vec<(String, String)> = Vec::new();
+
+        if let Some((_, _, ref old_m)) = old_manifest {
+            for rel in &old_m.env_add_path {
+                if let Some(p) = resolve_env_path(&current_dir, rel) {
+                    batch.remove_path(&p);
+                }
+            }
+            for k in old_m.env_set.keys() {
+                let key = k.trim();
+                if !key.is_empty() {
+                    batch.remove_var(key);
+                }
+            }
+        }
+
+        // Ensure `<scoop>/shims` (or global shims) is on PATH whenever shims are created (matching Scoop)
+        if !node.resolved.bins.is_empty() {
+            let shims_dir = paths.shims_dir(opts.global);
+            batch.add_path(&shims_dir);
+            added_paths.push(shims_dir);
+        }
         for rel in &node.resolved.env_add_path {
             if let Some(p) = resolve_env_path(&current_dir, rel) {
-                pending.add_paths.push(p);
+                batch.add_path(&p);
+                added_paths.push(p);
             }
         }
         if let Some(mdir) = psmodule_dir {
-            pending.add_psmodule_paths.push(mdir);
+            batch.add_psmodule_path(&mdir);
         }
         for (k, v) in &node.resolved.env_set {
             let key = k.trim();
             if !key.is_empty() {
-                pending
-                    .set_vars
-                    .push((key.to_string(), var_ctx.expand_str(v)));
+                let expanded = var_ctx.expand_str(v);
+                batch.set_var(key, &expanded);
+                set_vars.push((key.to_string(), expanded));
             }
         }
-    }
 
-    if !opts.no_scripts && !node.resolved.post_install.is_empty() {
-        let mut post_ctx = script_ctx;
-        post_ctx.dir = current_dir;
-        platform::run_lifecycle_scripts("post_install", &node.resolved.post_install, &post_ctx)
-            .await?;
-    }
+        if batch.commit_no_broadcast()? {
+            env_sync.dirty.store(true, Ordering::Relaxed);
+        }
+        env_sync.record(&added_paths, &set_vars);
 
-    drop(sp);
+        drop(sp);
+
+        if !opts.no_scripts && !node.resolved.post_install.is_empty() {
+            let (extra_env, extra_paths) = env_sync.snapshot();
+            let mut post_ctx = script_ctx;
+            post_ctx.dir = current_dir;
+            post_ctx.extra_env = extra_env;
+            post_ctx.extra_paths = extra_paths;
+            platform::run_lifecycle_scripts("post_install", &node.resolved.post_install, &post_ctx)
+                .await?;
+        }
+    }
 
     if !opts.quiet {
         let verb = if opts.is_update {
