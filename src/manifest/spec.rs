@@ -33,10 +33,11 @@ impl AppSpec {
         // Local manifest file path
         if trimmed.ends_with(".json") && Path::new(trimmed).is_file() {
             let path = PathBuf::from(trimmed);
-            let name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| {
+            let raw_name = path.file_stem().and_then(|s| s.to_str()).ok_or_else(|| {
+                HayakuError::InvalidSpec(input.to_string(), "invalid manifest filename".into())
+            })?;
+            let name = crate::core::fs_ops::validate_path_segment(raw_name, "app name")
+                .map_err(|_| {
                     HayakuError::InvalidSpec(input.to_string(), "invalid manifest filename".into())
                 })?
                 .to_string();
@@ -65,6 +66,15 @@ impl AppSpec {
             }
             None => (None, base.to_string()),
         };
+
+        if let Some(ref b) = bucket {
+            crate::core::fs_ops::validate_path_segment(b, "bucket name").map_err(|_| {
+                HayakuError::InvalidSpec(input.to_string(), format!("invalid bucket name '{b}'"))
+            })?;
+        }
+        crate::core::fs_ops::validate_path_segment(&name, "app name").map_err(|_| {
+            HayakuError::InvalidSpec(input.to_string(), format!("invalid app name '{name}'"))
+        })?;
 
         Ok(Self {
             name,

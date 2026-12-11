@@ -136,6 +136,16 @@ pub struct MockHttpServer {
 
 impl MockHttpServer {
     pub async fn start(files: HashMap<String, Vec<u8>>) -> Self {
+        Self::start_inner(files, false).await
+    }
+
+    /// Start a server that advertises `Accept-Ranges: bytes` on HEAD but ignores `Range` headers
+    /// on GET and always replies `200 OK` with the full body (testing Range fallback).
+    pub async fn start_ignoring_range(files: HashMap<String, Vec<u8>>) -> Self {
+        Self::start_inner(files, true).await
+    }
+
+    async fn start_inner(files: HashMap<String, Vec<u8>>, ignore_range: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let files = Arc::new(Mutex::new(files));
@@ -208,7 +218,8 @@ impl MockHttpServer {
 
                     get_cc.fetch_add(1, Ordering::SeqCst);
 
-                    if let Some(rh) = range_hdr
+                    if !ignore_range
+                        && let Some(rh) = range_hdr
                         && let Some(spec) = rh.strip_prefix("bytes=")
                         && let Some((s, e)) = spec.split_once('-')
                         && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())

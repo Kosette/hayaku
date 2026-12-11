@@ -87,7 +87,9 @@ pub fn save_index_atomic(path: &Path, index: &BucketIndex) -> Option<IndexBuffer
     if let Ok(mut f) = File::create(&tmp_path) {
         if f.write_all(MAGIC_HEADER).is_ok() && f.write_all(&bytes).is_ok() && f.flush().is_ok() {
             drop(f);
-            let _ = fs::rename(&tmp_path, path);
+            if fs::rename(&tmp_path, path).is_err() {
+                let _ = fs::remove_file(&tmp_path);
+            }
         } else {
             drop(f);
             let _ = fs::remove_file(&tmp_path);

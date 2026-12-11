@@ -1,10 +1,20 @@
 use flate2::read::GzDecoder;
 use std::fs::{self, File};
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 
-use crate::core::fs_ops::{remove_dir_parallel_safe, safe_join_rel, unique_temp_suffix};
+use crate::core::fs_ops::{
+    remove_dir_parallel_safe, safe_join_rel, unique_temp_suffix, validate_path_segment,
+};
 use crate::error::{HayakuError, Result};
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
 
 /// Options controlling archive extraction behavior.
 #[derive(Debug, Clone, Copy)]
@@ -52,15 +62,23 @@ pub fn extract_archive(
     } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
         let f = File::open(archive_path).map_err(|e| HayakuError::io_path(archive_path, e))?;
         let mut reader = BufReader::with_capacity(128 * 1024, f);
-        let mut decompressed = Vec::new();
-        lzma_rs::xz_decompress(&mut reader, &mut decompressed).map_err(|e| {
-            HayakuError::Extract {
+        // Stream xz decompression to a sibling temp file to avoid multi-GB RAM spikes
+        let tmp_tar = target_dir.join(format!(".xz_tmp.{}.tar", unique_temp_suffix()));
+        let _guard = TempFileGuard(tmp_tar.clone());
+        {
+            let out_f = File::create(&tmp_tar).map_err(|e| HayakuError::io_path(&tmp_tar, e))?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, out_f);
+            lzma_rs::xz_decompress(&mut reader, &mut writer).map_err(|e| HayakuError::Extract {
                 archive: archive_path.display().to_string(),
                 message: format!("xz decompression failed: {e}"),
-            }
-        })?;
+            })?;
+            writer
+                .flush()
+                .map_err(|e| HayakuError::io_path(&tmp_tar, e))?;
+        }
+        let tar_file = File::open(&tmp_tar).map_err(|e| HayakuError::io_path(&tmp_tar, e))?;
         extract_tar_reader(
-            io::Cursor::new(decompressed),
+            BufReader::with_capacity(128 * 1024, tar_file),
             archive_path,
             &target_dir,
             norm_prefix.as_deref(),
@@ -93,9 +111,10 @@ pub fn extract_archive(
         extract_single_compressed_file(archive_path, &lower, &target_dir, out_name)
     } else {
         // Standalone file / binary (e.g., .exe, .sh, .jar, etc.)
-        let out_path = target_dir.join(logical_filename);
+        let safe_name = validate_path_segment(logical_filename, "standalone filename")?;
+        let out_path = target_dir.join(safe_name);
         fs::copy(archive_path, &out_path).map_err(|e| HayakuError::io_path(&out_path, e))?;
-        maybe_mark_executable(&out_path, logical_filename);
+        maybe_mark_executable(&out_path, safe_name);
         Ok(())
     }
 }
@@ -137,7 +156,8 @@ fn extract_single_compressed_file(
     target_dir: &Path,
     out_name: &str,
 ) -> Result<()> {
-    let out_path = target_dir.join(out_name);
+    let safe_name = validate_path_segment(out_name, "compressed output filename")?;
+    let out_path = target_dir.join(safe_name);
     let f = File::open(archive_path).map_err(|e| HayakuError::io_path(archive_path, e))?;
     let mut reader = BufReader::with_capacity(128 * 1024, f);
     let mut out_file = File::create(&out_path).map_err(|e| HayakuError::io_path(&out_path, e))?;
@@ -307,18 +327,23 @@ fn extract_zip(archive_path: &Path, dest_dir: &Path, extract_prefix: Option<&str
             }
         })?;
 
+    let mut matched = 0usize;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| HayakuError::Extract {
             archive: archive_path.display().to_string(),
             message: e.to_string(),
         })?;
 
+        if entry.is_symlink() {
+            continue;
+        }
         let Some(enclosed) = entry.enclosed_name() else {
             continue;
         };
         let Some(rel) = map_entry_path(&enclosed, extract_prefix) else {
             continue;
         };
+        matched += 1;
         let out_path = dest_dir.join(&rel);
 
         if entry.is_dir() {
@@ -340,6 +365,15 @@ fn extract_zip(archive_path: &Path, dest_dir: &Path, extract_prefix: Option<&str
             }
         }
     }
+
+    if let Some(prefix) = extract_prefix
+        && matched == 0
+    {
+        return Err(HayakuError::Extract {
+            archive: archive_path.display().to_string(),
+            message: format!("extract_dir '{prefix}' not found in archive"),
+        });
+    }
     Ok(())
 }
 
@@ -355,6 +389,7 @@ fn extract_tar_reader<R: io::Read>(
         message: e.to_string(),
     })?;
 
+    let mut matched = 0usize;
     for entry_res in entries {
         let mut entry = entry_res.map_err(|e| HayakuError::Extract {
             archive: archive_path.display().to_string(),
@@ -370,8 +405,10 @@ fn extract_tar_reader<R: io::Read>(
         let out_path = dest_dir.join(&rel);
 
         if entry.header().entry_type().is_dir() {
+            matched += 1;
             fs::create_dir_all(&out_path).map_err(|e| HayakuError::io_path(&out_path, e))?;
         } else if entry.header().entry_type().is_file() {
+            matched += 1;
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| HayakuError::io_path(parent, e))?;
             }
@@ -387,6 +424,15 @@ fn extract_tar_reader<R: io::Read>(
                 }
             }
         }
+    }
+
+    if let Some(prefix) = extract_prefix
+        && matched == 0
+    {
+        return Err(HayakuError::Extract {
+            archive: archive_path.display().to_string(),
+            message: format!("extract_dir '{prefix}' not found in archive"),
+        });
     }
     Ok(())
 }
@@ -405,6 +451,7 @@ fn extract_7z(archive_path: &Path, dest_dir: &Path, extract_prefix: Option<&str>
         let status = std::process::Command::new("7z")
             .arg("x")
             .arg("-y")
+            .arg("-snl")
             .arg(format!("-o{}", work_dir.display()))
             .arg(archive_path)
             .output();

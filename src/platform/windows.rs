@@ -131,10 +131,11 @@ pub fn create_shim(
     match ext.as_str() {
         "ps1" => {
             let shim_ps1 = shims_dir.join(format!("{alias}.ps1"));
+            let ps_target = ps_escape(&target_str);
             let content = if args_str.is_empty() {
-                format!("& \"{target_str}\" @args\n")
+                format!("& '{ps_target}' @args\n")
             } else {
-                format!("& \"{target_str}\" {args_str} @args\n")
+                format!("& '{ps_target}' {args_str} @args\n")
             };
             fs::write(&shim_ps1, content).map_err(|e| HayakuError::io_path(&shim_ps1, e))?;
             let shim_cmd = shims_dir.join(format!("{alias}.cmd"));
@@ -178,6 +179,11 @@ pub fn create_shim(
 }
 
 fn write_cmd_shim(shims_dir: &Path, alias: &str, target_str: &str, args_str: &str) -> Result<()> {
+    if target_str.contains(['"', '\r', '\n']) {
+        return Err(HayakuError::Platform(format!(
+            "unsafe cmd shim target '{target_str}'"
+        )));
+    }
     let shim_cmd = shims_dir.join(format!("{alias}.cmd"));
     let content = if args_str.is_empty() {
         format!("@\"{target_str}\" %*\r\n")
@@ -296,9 +302,7 @@ impl EnvBatchImpl {
 
             if path_changed {
                 let joined = entries.join(";");
-                env_key
-                    .set_value("Path", &joined)
-                    .map_err(|e| HayakuError::Platform(format!("failed to write Path: {e}")))?;
+                write_reg_string_preserving_type(&env_key, "Path", &joined)?;
                 changed = true;
             }
         }
@@ -322,9 +326,7 @@ impl EnvBatchImpl {
 
             if psmod_changed {
                 let joined = entries.join(";");
-                env_key.set_value("PSModulePath", &joined).map_err(|e| {
-                    HayakuError::Platform(format!("failed to write PSModulePath: {e}"))
-                })?;
+                write_reg_string_preserving_type(&env_key, "PSModulePath", &joined)?;
                 changed = true;
             }
         }
@@ -347,6 +349,32 @@ impl EnvBatchImpl {
         }
         Ok(())
     }
+}
+
+/// Write a Windows environment registry value while preserving `REG_EXPAND_SZ` (or using it
+/// whenever the value contains `%...%` variable references) so `%SystemRoot%` etc. keep expanding.
+fn write_reg_string_preserving_type(env_key: &RegKey, name: &str, value: &str) -> Result<()> {
+    use winreg::RegValue;
+    use winreg::enums::{REG_EXPAND_SZ, REG_SZ};
+
+    let keep_expand = matches!(
+        env_key.get_raw_value(name).map(|v| v.vtype),
+        Ok(REG_EXPAND_SZ)
+    ) || value.contains('%');
+
+    let bytes: Vec<u8> = std::ffi::OsStr::new(value)
+        .encode_wide()
+        .chain(std::iter::once(0u16))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let raw = RegValue {
+        bytes: bytes.into(),
+        vtype: if keep_expand { REG_EXPAND_SZ } else { REG_SZ },
+    };
+    env_key
+        .set_raw_value(name, &raw)
+        .map_err(|e| HayakuError::Platform(format!("failed to write {name}: {e}")))?;
+    Ok(())
 }
 
 fn normalize_win_path(p: &str) -> String {

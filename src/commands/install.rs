@@ -1,5 +1,5 @@
 use futures_util::future::try_join_all;
-use indicatif::MultiProgress;
+use indicatif::{MultiProgress, ProgressBar};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use crate::core::download::{DownloadContext, DownloadOptions, build_http_client,
 use crate::core::extract::{ExtractOptions, extract_archive};
 use crate::core::fs_ops::{
     atomic_remove_dir_parallel, normalize_rel_path, resolve_env_path, safe_join_rel,
-    swap_current_link, unique_temp_suffix,
+    swap_current_link, unique_temp_suffix, validate_path_segment,
 };
 use crate::core::lock::AppLock;
 use crate::core::persist::{link_persist_entries, unlink_persist_entries};
@@ -55,6 +55,15 @@ struct NodeOutput {
     app_name: String,
     notes: Vec<String>,
     suggest: BTreeMap<String, Vec<String>>,
+}
+
+/// RAII guard ensuring an indicatif spinner is always cleared even on early `?` returns.
+struct SpinnerGuard(ProgressBar);
+
+impl Drop for SpinnerGuard {
+    fn drop(&mut self) {
+        self.0.finish_and_clear();
+    }
 }
 
 pub async fn run(paths: &ScoopPaths, args: InstallArgs, cancel: CancellationToken) -> Result<()> {
@@ -269,6 +278,13 @@ async fn install_single_node(
         return Err(HayakuError::Cancelled);
     }
 
+    let safe_ver = validate_path_segment(&node.resolved.version, "version")?;
+    if safe_ver.eq_ignore_ascii_case("current") {
+        return Err(HayakuError::Other(
+            "unsafe version 'current': reserved directory name".into(),
+        ));
+    }
+
     // Check existing installation status
     let existing = read_installed_app(paths, &node.name, opts.global);
     if let Some(ref inst) = existing
@@ -355,11 +371,11 @@ async fn install_single_node(
     }
 
     // STAGE 2: Offloaded parallel extraction into an isolated staging directory
-    let sp = ui::make_spinner(
+    let sp = SpinnerGuard(ui::make_spinner(
         mp,
         &node.name,
         &format!("extracting {}...", node.resolved.version),
-    );
+    ));
 
     let app_dir = paths.app_dir(&node.name, opts.global);
     let version_dir = paths.app_version_dir(&node.name, &node.resolved.version, opts.global);
@@ -401,13 +417,12 @@ async fn install_single_node(
     .map_err(|e| HayakuError::Other(e.to_string()))?;
 
     if let Err(e) = extract_res {
-        sp.finish_and_clear();
         let _ = atomic_remove_dir_parallel(&staging_dir);
         return Err(e);
     }
 
     // STAGE 3: Atomic directory placement, persist linking, current swap, shims & hooks
-    sp.set_message("linking & configuring...");
+    sp.0.set_message("linking & configuring...");
 
     // If updating from an older version, run its uninstaller (on update) and clean up old shims/shortcuts/psmodule/env
     let old_manifest = existing.as_ref().and_then(|inst| {
@@ -417,66 +432,49 @@ async fn install_single_node(
             .map(|m| (inst, mpath, m.resolve_for_arch(&inst.architecture)))
     });
 
-    if let Some((old_inst, ref old_mpath, ref old_m)) = old_manifest {
-        if opts.is_update
-            && !opts.no_scripts
-            && let Some(ref uninst) = old_m.uninstaller
-        {
-            let old_ver_dir = paths.app_version_dir(&node.name, &old_inst.version, opts.global);
-            let old_dir = if old_ver_dir.is_dir() {
-                old_ver_dir
-            } else {
-                old_inst.current_dir.clone()
-            };
-            let old_persist = paths.app_persist_dir(&node.name, opts.global);
-            let old_script_ctx = ScriptContext {
-                app: node.name.clone(),
-                version: old_inst.version.clone(),
-                bucket: old_inst.bucket.clone(),
-                architecture: old_inst.architecture.clone(),
-                cmd: "update".to_string(),
-                global: opts.global,
-                dir: old_dir.clone(),
-                original_dir: old_dir.clone(),
-                persist_dir: old_persist,
-                scoop_dir: paths.root.clone(),
-                global_dir: paths.global_root.clone(),
-                buckets_dir: paths.buckets_dir(),
-                cache_dir: paths.cache.clone(),
-                cfg_path: paths.config_path.clone(),
-                manifest_path: old_mpath.is_file().then(|| old_mpath.clone()),
-                fname: None,
-            };
-            let old_var_ctx =
-                ScoopVarContext::from_paths(paths, &node.name, &old_inst.version, opts.global)
-                    .with_dir(old_dir.clone())
-                    .with_arch(&old_inst.architecture);
-            run_installer_spec(
-                "uninstaller",
-                uninst,
-                &old_dir,
-                &old_var_ctx,
-                &old_script_ctx,
-                false,
-            )
-            .await?;
-        }
-
-        let _ = remove_app_shims(paths, &old_m.bins, opts.global);
-        let _ = remove_app_shortcuts(paths, &old_m.shortcuts, opts.global);
-        if let Some(ref psm) = old_m.psmodule {
-            let _ = remove_psmodule(paths, psm, opts.global);
-        }
-        let mut pending = env_changes.lock().unwrap();
-        let current_dir = paths.app_current_dir(&node.name, opts.global);
-        for rel in &old_m.env_add_path {
-            if let Some(p) = resolve_env_path(&current_dir, rel) {
-                pending.remove_paths.push(p);
-            }
-        }
-        for k in old_m.env_set.keys() {
-            pending.remove_vars.push(k.clone());
-        }
+    if let Some((old_inst, ref old_mpath, ref old_m)) = old_manifest
+        && opts.is_update
+        && !opts.no_scripts
+        && let Some(ref uninst) = old_m.uninstaller
+    {
+        let old_ver_dir = paths.app_version_dir(&node.name, &old_inst.version, opts.global);
+        let old_dir = if old_ver_dir.is_dir() {
+            old_ver_dir
+        } else {
+            old_inst.current_dir.clone()
+        };
+        let old_persist = paths.app_persist_dir(&node.name, opts.global);
+        let old_script_ctx = ScriptContext {
+            app: node.name.clone(),
+            version: old_inst.version.clone(),
+            bucket: old_inst.bucket.clone(),
+            architecture: old_inst.architecture.clone(),
+            cmd: "update".to_string(),
+            global: opts.global,
+            dir: old_dir.clone(),
+            original_dir: old_dir.clone(),
+            persist_dir: old_persist,
+            scoop_dir: paths.root.clone(),
+            global_dir: paths.global_root.clone(),
+            buckets_dir: paths.buckets_dir(),
+            cache_dir: paths.cache.clone(),
+            cfg_path: paths.config_path.clone(),
+            manifest_path: old_mpath.is_file().then(|| old_mpath.clone()),
+            fname: None,
+        };
+        let old_var_ctx =
+            ScoopVarContext::from_paths(paths, &node.name, &old_inst.version, opts.global)
+                .with_dir(old_dir.clone())
+                .with_arch(&old_inst.architecture);
+        run_installer_spec(
+            "uninstaller",
+            uninst,
+            &old_dir,
+            &old_var_ctx,
+            &old_script_ctx,
+            false,
+        )
+        .await?;
     }
 
     // If target version dir already exists (--force reinstall), unlink persist safely then remove
@@ -488,14 +486,12 @@ async fn install_single_node(
             .map_err(|e| HayakuError::Other(e.to_string()))
             .and_then(|r| r);
         if let Err(e) = rm_res {
-            sp.finish_and_clear();
             let _ = atomic_remove_dir_parallel(&staging_dir);
             return Err(e);
         }
     }
 
     if let Err(e) = fs::rename(&staging_dir, &version_dir) {
-        sp.finish_and_clear();
         let _ = atomic_remove_dir_parallel(&staging_dir);
         return Err(HayakuError::io_path(&version_dir, e));
     }
@@ -574,6 +570,26 @@ async fn install_single_node(
     // Atomically switch `current` junction/symlink
     swap_current_link(&app_dir, &version_dir)?;
 
+    // Remove previous version's shims/shortcuts/psmodule/env only after the new version is live
+    if let Some((_, _, ref old_m)) = old_manifest {
+        let _ = remove_app_shims(paths, &old_m.bins, opts.global);
+        let _ = remove_app_shortcuts(paths, &old_m.shortcuts, opts.global);
+        if let Some(ref psm) = old_m.psmodule {
+            let _ = remove_psmodule(paths, psm, opts.global);
+        }
+        let mut pending = env_changes.lock().unwrap();
+        for rel in &old_m.env_add_path {
+            if let Some(p) = resolve_env_path(&current_dir, rel) {
+                pending.remove_paths.push(p);
+            }
+        }
+        for k in old_m.env_set.keys() {
+            if !k.trim().is_empty() {
+                pending.remove_vars.push(k.clone());
+            }
+        }
+    }
+
     // Create shims, shortcuts, and optional PowerShell module link pointing through `current/`
     create_app_shims(
         paths,
@@ -613,7 +629,12 @@ async fn install_single_node(
             pending.add_psmodule_paths.push(mdir);
         }
         for (k, v) in &node.resolved.env_set {
-            pending.set_vars.push((k.clone(), var_ctx.expand_str(v)));
+            let key = k.trim();
+            if !key.is_empty() {
+                pending
+                    .set_vars
+                    .push((key.to_string(), var_ctx.expand_str(v)));
+            }
         }
     }
 
@@ -624,7 +645,7 @@ async fn install_single_node(
             .await?;
     }
 
-    sp.finish_and_clear();
+    drop(sp);
 
     if !opts.quiet {
         let verb = if opts.is_update {

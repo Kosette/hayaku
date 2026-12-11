@@ -34,16 +34,21 @@ pub fn load_or_build_index(paths: &ScoopPaths, bypass_cache: bool) -> IndexBuffe
 
     let cache_path = paths.index_cache_path();
 
-    if !bypass_cache
-        && let Some(buf) = load_mmap_index(&cache_path)
-        && let Some(archived) = buf.as_archived()
-    {
-        if is_cache_completely_fresh(archived, &current_metas) {
-            return buf;
+    if !bypass_cache {
+        let mut rebuilt_opt: Option<BucketIndex> = None;
+        if let Some(buf) = load_mmap_index(&cache_path)
+            && let Some(archived) = buf.as_archived()
+        {
+            if is_cache_completely_fresh(archived, &current_metas) {
+                return buf;
+            }
+            // Incremental rebuild: reuse unchanged buckets, rescan only dirty/new ones.
+            // Drop `buf` (unmapping the file) before atomically replacing `cache_path` on Windows.
+            rebuilt_opt = Some(rebuild_incremental(Some(archived), &current_metas));
         }
-        // Incremental rebuild: reuse unchanged buckets, rescan only dirty/new ones
-        let rebuilt = rebuild_incremental(Some(archived), &current_metas);
-        if let Some(saved) = save_index_atomic(&cache_path, &rebuilt) {
+        if let Some(rebuilt) = rebuilt_opt
+            && let Some(saved) = save_index_atomic(&cache_path, &rebuilt)
+        {
             return saved;
         }
     }

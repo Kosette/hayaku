@@ -728,3 +728,137 @@ async fn test_batch2_installer_suggest_psmodule_gz_cookie_and_innosetup() {
         String::from_utf8_lossy(&inno_out.stderr)
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_security_hardening_and_range_fallback() {
+    let env = MockScoopEnv::new();
+
+    let (ok_zip, ok_hash) = build_zip(&[("a.sh", b"#!/bin/sh\necho ok\n", 0o755)]);
+    let mut files = HashMap::new();
+    files.insert("/ok.zip".to_string(), ok_zip.clone());
+    let server = MockHttpServer::start(files).await;
+
+    // 1. Unsafe version traversal (`../../escape`) must be rejected
+    env.write_manifest(
+        "main",
+        "bad-ver",
+        &format!(
+            r#"{{"version":"../../escape","url":"{}","hash":"sha256:{ok_hash}"}}"#,
+            server.url("/ok.zip")
+        ),
+    );
+    let out = env.run_hk(&["install", "bad-ver"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unsafe version"),
+        "expected unsafe version rejection, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!env.root.join("apps/bad-ver").exists());
+
+    // 2. Reserved version name (`current`) must be rejected
+    env.write_manifest(
+        "main",
+        "cur-ver",
+        &format!(
+            r#"{{"version":"current","url":"{}","hash":"sha256:{ok_hash}"}}"#,
+            server.url("/ok.zip")
+        ),
+    );
+    let out = env.run_hk(&["install", "cur-ver"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("reserved directory name"),
+        "expected reserved version rejection, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 3. Unsafe shim alias traversal (`../../evil`) must be rejected
+    env.write_manifest(
+        "main",
+        "bad-shim",
+        &format!(
+            r#"{{"version":"1.0.0","url":"{}","hash":"sha256:{ok_hash}","bin":[["a.sh","../../evil"]]}}"#,
+            server.url("/ok.zip")
+        ),
+    );
+    let out = env.run_hk(&["install", "bad-shim"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unsafe shim alias"),
+        "expected unsafe shim alias rejection, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 4. Non-matching extract_dir must fail explicitly instead of silently installing empty dir
+    env.write_manifest(
+        "main",
+        "bad-edir",
+        &format!(
+            r#"{{"version":"1.0.0","url":"{}","hash":"sha256:{ok_hash}","extract_dir":"nonexistent"}}"#,
+            server.url("/ok.zip")
+        ),
+    );
+    let out = env.run_hk(&["install", "bad-edir"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("extract_dir 'nonexistent' not found in archive"),
+        "expected extract_dir mismatch error, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 5. Server advertising Accept-Ranges on HEAD but ignoring Range (200 OK) on GET
+    //    must cleanly fall back to single-stream download and pass hash verification
+    let payload = vec![b'Z'; 48 * 1024];
+    let (tgz_bytes, tgz_hash) = build_tar_gz(&[("payload.bin", &payload, 0o644)]);
+    let mut nr_files = HashMap::new();
+    nr_files.insert("/norange.tar.gz".to_string(), tgz_bytes);
+    let nr_server = MockHttpServer::start_ignoring_range(nr_files).await;
+
+    env.write_manifest(
+        "main",
+        "fallback-pkg",
+        &format!(
+            r#"{{"version":"1.0.0","url":"{}","hash":"sha256:{tgz_hash}"}}"#,
+            nr_server.url("/norange.tar.gz")
+        ),
+    );
+    let out = env.run_hk_with_env(
+        &["install", "fallback-pkg", "--chunks", "4"],
+        &[("HAYAKU_RANGE_THRESHOLD", "100")],
+    );
+    assert!(
+        out.status.success(),
+        "Range 200 OK fallback install failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(nr_server.range_count.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fs::read(env.root.join("apps/fallback-pkg/current/payload.bin")).unwrap(),
+        payload
+    );
+
+    // 6. Local `file://` URL with percent-encoded space in filename
+    let local_zip = env.temp.path().join("my pkg.zip");
+    fs::write(&local_zip, &ok_zip).unwrap();
+    let file_url = url::Url::from_file_path(&local_zip).unwrap().to_string();
+    assert!(
+        file_url.contains("my%20pkg.zip"),
+        "expected percent-encoded file URL, got: {file_url}"
+    );
+    env.write_manifest(
+        "main",
+        "local-pkg",
+        &format!(r#"{{"version":"1.0.0","url":"{file_url}","hash":"sha256:{ok_hash}"}}"#),
+    );
+    let out = env.run_hk(&["install", "local-pkg"]);
+    assert!(
+        out.status.success(),
+        "local file:// install failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(env.root.join("apps/local-pkg/current/a.sh").is_file());
+}

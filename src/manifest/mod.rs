@@ -482,8 +482,18 @@ impl Manifest {
         let cookie_header = self.cookie.as_ref().and_then(|map| {
             let pairs: Vec<String> = map
                 .iter()
-                .filter(|(k, _)| !k.trim().is_empty())
-                .map(|(k, v)| format!("{}={}", k.trim(), v.trim()))
+                .filter_map(|(k, v)| {
+                    let k = k.trim();
+                    let v = v.trim();
+                    if k.is_empty()
+                        || k.contains([';', '='])
+                        || k.chars().any(|c| c.is_control())
+                        || v.chars().any(|c| c.is_control())
+                    {
+                        return None;
+                    }
+                    Some(format!("{k}={v}"))
+                })
                 .collect();
             (!pairs.is_empty()).then(|| pairs.join("; "))
         });
@@ -671,15 +681,16 @@ impl Manifest {
 pub fn parse_scoop_url(raw: &str) -> (String, String) {
     if let Some((base, frag)) = raw.split_once("#/") {
         let renamed = frag
-            .rsplit('/')
+            .rsplit(['/', '\\'])
             .next()
-            .filter(|s| !s.is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
             .unwrap_or("download");
         return (base.to_string(), renamed.to_string());
     }
 
     let without_frag = raw.split('#').next().unwrap_or(raw);
-    let filename = url::Url::parse(without_frag)
+    let raw_name = url::Url::parse(without_frag)
         .ok()
         .and_then(|u| {
             u.path_segments()
@@ -688,7 +699,7 @@ pub fn parse_scoop_url(raw: &str) -> (String, String) {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
             without_frag
-                .rsplit('/')
+                .rsplit(['/', '\\'])
                 .next()
                 .unwrap_or("download")
                 .split('?')
@@ -697,7 +708,15 @@ pub fn parse_scoop_url(raw: &str) -> (String, String) {
                 .to_string()
         });
 
-    (without_frag.to_string(), filename)
+    let safe_name = raw_name
+        .rsplit(['/', '\\'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .unwrap_or("download")
+        .to_string();
+
+    (without_frag.to_string(), safe_name)
 }
 
 /// Longest known Scoop template variable name (`original_dir`, 12 bytes).
@@ -1062,5 +1081,45 @@ mod tests {
             ctx.expand_str("/S /FILE=$fname /ARCH=$architecture"),
             "/S /FILE=setup.exe /ARCH=64bit"
         );
+    }
+
+    #[test]
+    fn test_url_fragment_cookie_and_path_segment_hardening() {
+        // Backslash/dotdot traversal in `#/` fragment must be stripped to safe filename
+        let (fetch, fname) = parse_scoop_url(r"https://example.com/app.zip#/..\..\evil.exe");
+        assert_eq!(fetch, "https://example.com/app.zip");
+        assert_eq!(fname, "evil.exe");
+
+        let (_, fname_dotdot) = parse_scoop_url("https://example.com/app.zip#/..");
+        assert_eq!(fname_dotdot, "download");
+
+        // Cookie sanitization drops keys/values with control chars or `;`/`=` in keys
+        let m = Manifest::parse_str(
+            r#"{
+              "version": "1.0.0",
+              "url": "https://example.com/a.zip",
+              "cookie": {
+                "good": "val",
+                "bad;key": "1",
+                "bad=key": "2",
+                "crlf": "ok\r\nX-Injected: 1",
+                "bad\nkey": "3"
+              }
+            }"#,
+            "cookie-sec",
+        )
+        .unwrap()
+        .resolve_for_arch("64bit");
+        assert_eq!(m.downloads[0].cookie.as_deref(), Some("good=val"));
+
+        // validate_path_segment rejects traversal, drive prefixes, control chars
+        use crate::core::fs_ops::validate_path_segment;
+        assert!(validate_path_segment("1.2.3-rc1", "version").is_ok());
+        for bad in ["", ".", "..", "a/b", r"a\b", "C:foo", "a\nb", "a\0b"] {
+            assert!(
+                validate_path_segment(bad, "test").is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
     }
 }

@@ -1,5 +1,4 @@
 use std::fs::{self, File, OpenOptions};
-use std::path::PathBuf;
 
 use crate::config::ScoopPaths;
 use crate::error::{HayakuError, Result};
@@ -10,7 +9,6 @@ use crate::error::{HayakuError, Result};
 /// or concurrent installs/updates of independent app `bar`.
 pub struct AppLock {
     _file: File,
-    _path: PathBuf,
 }
 
 impl AppLock {
@@ -39,10 +37,7 @@ impl AppLock {
             .map_err(|e| HayakuError::io_path(&lock_path, e))?;
 
         match file.try_lock() {
-            Ok(()) => Ok(Self {
-                _file: file,
-                _path: lock_path,
-            }),
+            Ok(()) => Ok(Self { _file: file }),
             Err(std::fs::TryLockError::WouldBlock) => {
                 Err(HayakuError::LockBusy(app_name.to_string()))
             }

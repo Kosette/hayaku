@@ -70,10 +70,17 @@ pub fn create_shim(
     // Write an executable POSIX shim script so integration tests can invoke it directly on Linux
     let exec_path = shims_dir.join(alias);
     let quoted_target = target_str.replace('\'', "'\\''");
-    let script = if args_str.is_empty() {
+    let quoted_args: Vec<String> = args
+        .iter()
+        .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+        .collect();
+    let script = if quoted_args.is_empty() {
         format!("#!/bin/sh\nexec '{quoted_target}' \"$@\"\n")
     } else {
-        format!("#!/bin/sh\nexec '{quoted_target}' {args_str} \"$@\"\n")
+        format!(
+            "#!/bin/sh\nexec '{quoted_target}' {} \"$@\"\n",
+            quoted_args.join(" ")
+        )
     };
     fs::write(&exec_path, script).map_err(|e| HayakuError::io_path(&exec_path, e))?;
     let mut perms = fs::metadata(&exec_path)

@@ -64,18 +64,23 @@ impl StreamHasher {
 }
 
 /// Parse Scoop hash syntax (`sha256:abc`, `sha512:abc`, `sha1:abc`, `md5:abc`, or bare sha256).
-pub fn parse_expected_hash(spec: &str) -> (HashAlgo, String) {
+pub fn parse_expected_hash(spec: &str) -> Result<(HashAlgo, String)> {
     let trimmed = spec.trim();
     if let Some((prefix, digest)) = trimmed.split_once(':') {
-        let algo = match prefix.to_ascii_lowercase().as_str() {
+        let algo = match prefix.trim().to_ascii_lowercase().as_str() {
+            "sha256" => HashAlgo::Sha256,
             "sha512" => HashAlgo::Sha512,
             "sha1" => HashAlgo::Sha1,
             "md5" => HashAlgo::Md5,
-            _ => HashAlgo::Sha256,
+            other => {
+                return Err(HayakuError::Other(format!(
+                    "unsupported hash algorithm '{other}' in '{spec}'"
+                )));
+            }
         };
-        (algo, digest.trim().to_ascii_lowercase())
+        Ok((algo, digest.trim().to_ascii_lowercase()))
     } else {
-        (HashAlgo::Sha256, trimmed.to_ascii_lowercase())
+        Ok((HashAlgo::Sha256, trimmed.to_ascii_lowercase()))
     }
 }
 
@@ -170,9 +175,15 @@ pub async fn download_item(
 
     let cache_path = cache_file_path(ctx.paths, app, version, &item.raw_url);
 
-    // 1. Local `file://` URL support (great for offline manifests & tests)
-    if let Some(local_path) = item.fetch_url.strip_prefix("file://") {
-        let src = PathBuf::from(local_path);
+    // 1. Local `file://` URL support (handles both Unix `file:///tmp/a` and Windows `file:///C:/a%20b`)
+    if item.fetch_url.starts_with("file://") {
+        let src = url::Url::parse(&item.fetch_url)
+            .ok()
+            .and_then(|u| u.to_file_path().ok())
+            .ok_or_else(|| HayakuError::Download {
+                url: item.fetch_url.clone(),
+                message: "invalid file:// URL".into(),
+            })?;
         if !ctx.opts.skip_hash
             && let Some(ref expected) = item.hash
         {
@@ -221,7 +232,15 @@ pub async fn download_item(
 
     let result = match range_info {
         Some(total_len) if total_len >= range_threshold => {
-            download_parallel_ranged(ctx, app, item, &tmp_path, total_len).await
+            match download_parallel_ranged(ctx, app, item, &tmp_path, total_len).await {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    // Server ignored Range header (replied 200 OK); fall back to single-pass streaming
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    download_single_pass_streaming(ctx, app, item, &tmp_path).await
+                }
+                Err(e) => Err(e),
+            }
         }
         _ => download_single_pass_streaming(ctx, app, item, &tmp_path).await,
     };
@@ -281,6 +300,18 @@ async fn download_single_pass_streaming(
     item: &DownloadItem,
     dest: &Path,
 ) -> Result<()> {
+    let mut hasher = if !ctx.opts.skip_hash {
+        match item.hash.as_deref() {
+            Some(h) => {
+                let (algo, exp) = parse_expected_hash(h)?;
+                Some((StreamHasher::new(algo), exp))
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
     let url = &item.fetch_url;
     let mut req = ctx.client.get(url);
     if let Some(ref c) = item.cookie {
@@ -306,15 +337,6 @@ async fn download_single_pass_streaming(
         b
     } else {
         ui::make_spinner(ctx.mp, app, "downloading...")
-    };
-
-    let mut hasher = if !ctx.opts.skip_hash {
-        item.hash.as_deref().map(|h| {
-            let (algo, exp) = parse_expected_hash(h);
-            (StreamHasher::new(algo), exp)
-        })
-    } else {
-        None
     };
 
     let file = tokio::fs::File::create(dest)
@@ -365,13 +387,15 @@ async fn download_single_pass_streaming(
 }
 
 /// Parallel multi-connection HTTP Range download (built-in aria2-like acceleration).
+/// Returns `Ok(true)` on success, or `Ok(false)` when the server ignores `Range` and replies `200 OK`
+/// so the caller can cleanly fall back to single-connection streaming.
 async fn download_parallel_ranged(
     ctx: &DownloadContext<'_>,
     app: &str,
     item: &DownloadItem,
     dest: &Path,
     total_len: u64,
-) -> Result<()> {
+) -> Result<bool> {
     let url = &item.fetch_url;
     let chunk_count = ctx.opts.chunks.clamp(2, 16) as u64;
     let chunk_size = total_len.div_ceil(chunk_count);
@@ -399,6 +423,8 @@ async fn download_parallel_ranged(
             .map_err(|e| HayakuError::io_path(dest, e))?,
     );
 
+    // Child token cancels only sibling slices of THIS download, never sibling apps in the DAG!
+    let local_cancel = ctx.cancel.child_token();
     let mut handles = Vec::new();
     for i in 0..chunk_count {
         let start = i * chunk_size;
@@ -415,7 +441,7 @@ async fn download_parallel_ranged(
             start,
             end,
             pb: pb.clone(),
-            cancel: ctx.cancel.clone(),
+            cancel: local_cancel.clone(),
         };
 
         handles.push(tokio::spawn(
@@ -423,25 +449,41 @@ async fn download_parallel_ranged(
         ));
     }
 
+    let mut fallback_single = false;
+    let mut first_err: Option<HayakuError> = None;
+
     for h in handles {
         match h.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                ctx.cancel.cancel();
-                pb.finish_and_clear();
-                return Err(e);
+            Ok(RangeSliceResult::Ok) => {}
+            Ok(RangeSliceResult::NotPartial) => {
+                fallback_single = true;
+                local_cancel.cancel();
+            }
+            Ok(RangeSliceResult::Err(e)) => {
+                if first_err.is_none() && !fallback_single {
+                    first_err = Some(e);
+                }
+                local_cancel.cancel();
             }
             Err(e) => {
-                ctx.cancel.cancel();
-                pb.finish_and_clear();
-                return Err(HayakuError::Other(e.to_string()));
+                if first_err.is_none() && !fallback_single {
+                    first_err = Some(HayakuError::Other(e.to_string()));
+                }
+                local_cancel.cancel();
             }
         }
     }
 
-    // Ensure all writes are flushed before hashing
+    // Ensure all writes are flushed and handles dropped before returning or hashing
     drop(shared_file);
     pb.finish_and_clear();
+
+    if fallback_single {
+        return Ok(false);
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
 
     if !ctx.opts.skip_hash
         && let Some(exp) = item.hash.as_deref()
@@ -453,7 +495,13 @@ async fn download_parallel_ranged(
             .map_err(|e| HayakuError::Other(e.to_string()))??;
     }
 
-    Ok(())
+    Ok(true)
+}
+
+enum RangeSliceResult {
+    Ok,
+    NotPartial,
+    Err(HayakuError),
 }
 
 struct RangeSliceTask {
@@ -467,45 +515,81 @@ struct RangeSliceTask {
     cancel: CancellationToken,
 }
 
-async fn download_range_slice(task: RangeSliceTask) -> Result<()> {
+async fn download_range_slice(task: RangeSliceTask) -> RangeSliceResult {
     let range_hdr = format!("bytes={}-{}", task.start, task.end);
     let mut req = task.client.get(&task.url).header(RANGE, range_hdr);
     if let Some(ref c) = task.cookie {
         req = req.header(COOKIE, c);
     }
-    let resp = req.send().await.map_err(|e| HayakuError::Download {
-        url: task.url.clone(),
-        message: e.to_string(),
-    })?;
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return RangeSliceResult::Err(HayakuError::Download {
+                url: task.url,
+                message: e.to_string(),
+            });
+        }
+    };
 
-    if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT && !resp.status().is_success() {
-        return Err(HayakuError::Download {
+    if resp.status() == reqwest::StatusCode::OK {
+        return RangeSliceResult::NotPartial;
+    }
+    if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return RangeSliceResult::Err(HayakuError::Download {
             url: task.url,
             message: format!("HTTP {} on range request", resp.status()),
         });
     }
 
+    let expected_end = task.end + 1;
     let mut offset = task.start;
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = tokio::select! {
-        _ = task.cancel.cancelled() => return Err(HayakuError::Cancelled),
+        _ = task.cancel.cancelled() => return RangeSliceResult::Err(HayakuError::Cancelled),
         item = stream.next() => item,
     } {
-        let bytes = chunk_res.map_err(|e| HayakuError::Download {
-            url: task.url.clone(),
-            message: e.to_string(),
-        })?;
+        let bytes = match chunk_res {
+            Ok(b) => b,
+            Err(e) => {
+                return RangeSliceResult::Err(HayakuError::Download {
+                    url: task.url,
+                    message: e.to_string(),
+                });
+            }
+        };
         let len = bytes.len() as u64;
+        if offset.saturating_add(len) > expected_end {
+            return RangeSliceResult::Err(HayakuError::Download {
+                url: task.url,
+                message: "server returned more bytes than requested range".into(),
+            });
+        }
         let file_clone = Arc::clone(&task.file);
         let write_offset = offset;
-        tokio::task::spawn_blocking(move || write_all_at(&file_clone, &bytes, write_offset))
-            .await
-            .map_err(|e| HayakuError::Other(e.to_string()))??;
+        let write_res =
+            tokio::task::spawn_blocking(move || write_all_at(&file_clone, &bytes, write_offset))
+                .await
+                .map_err(|e| HayakuError::Other(e.to_string()))
+                .and_then(|r| r);
+        if let Err(e) = write_res {
+            return RangeSliceResult::Err(e);
+        }
         offset += len;
         task.pb.inc(len);
     }
 
-    Ok(())
+    if offset != expected_end {
+        return RangeSliceResult::Err(HayakuError::Download {
+            url: task.url,
+            message: format!(
+                "truncated range response: received {} of {} bytes",
+                offset - task.start,
+                expected_end - task.start
+            ),
+        });
+    }
+
+    RangeSliceResult::Ok
 }
 
 #[cfg(unix)]
@@ -534,7 +618,7 @@ fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> Result<()> {
 
 /// Verify an existing file's hash using a large 256 KiB sequential buffer.
 pub fn verify_file_hash(path: &Path, expected_spec: &str) -> Result<()> {
-    let (algo, expected_hex) = parse_expected_hash(expected_spec);
+    let (algo, expected_hex) = parse_expected_hash(expected_spec)?;
     let file = File::open(path).map_err(|e| HayakuError::io_path(path, e))?;
     let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut hasher = StreamHasher::new(algo);
@@ -564,4 +648,40 @@ pub fn sha256_bytes(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
     hex::encode(h.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_expected_hash_algorithms() {
+        let (algo, hex) = parse_expected_hash("sha256:ABCDEF").unwrap();
+        assert!(matches!(algo, HashAlgo::Sha256));
+        assert_eq!(hex, "abcdef");
+
+        assert!(matches!(
+            parse_expected_hash("sha512:1234").unwrap().0,
+            HashAlgo::Sha512
+        ));
+        assert!(matches!(
+            parse_expected_hash("sha1:1234").unwrap().0,
+            HashAlgo::Sha1
+        ));
+        assert!(matches!(
+            parse_expected_hash("md5:1234").unwrap().0,
+            HashAlgo::Md5
+        ));
+        assert!(matches!(
+            parse_expected_hash("deadbeef").unwrap().0,
+            HashAlgo::Sha256
+        ));
+
+        // Unsupported prefix must error rather than silently falling back to sha256
+        let err = parse_expected_hash("sha384:abcd").unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported hash algorithm"),
+            "unexpected error: {err}"
+        );
+    }
 }

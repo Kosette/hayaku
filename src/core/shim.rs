@@ -1,5 +1,8 @@
+use std::path::Path;
+
 use crate::config::ScoopPaths;
-use crate::error::Result;
+use crate::core::fs_ops::{normalize_rel_path, safe_join_rel, validate_path_segment};
+use crate::error::{HayakuError, Result};
 use crate::manifest::{BinSpec, ScoopVarContext};
 use crate::platform;
 
@@ -19,10 +22,26 @@ pub fn create_app_shims(
     let var_ctx = ScoopVarContext::from_paths(paths, app, version, global);
 
     for bin in bins {
-        let rel = crate::core::fs_ops::normalize_rel_path(&bin.target);
-        let target = current_dir.join(&rel);
+        let alias = validate_path_segment(&bin.alias, "shim alias")?;
+        let target_norm = normalize_rel_path(bin.target.trim());
+        if target_norm.contains(['\r', '\n', '\0']) {
+            return Err(HayakuError::Other(format!(
+                "unsafe shim target '{}': control characters are not allowed",
+                bin.target
+            )));
+        }
+        let target = if Path::new(&target_norm).is_absolute() {
+            Path::new(&target_norm).to_path_buf()
+        } else {
+            safe_join_rel(&current_dir, &bin.target, "bin target")?
+        };
         let expanded_args = var_ctx.expand_lines(&bin.args);
-        platform::create_shim(&shims_dir, &paths.root, &target, &bin.alias, &expanded_args)?;
+        if expanded_args.iter().any(|a| a.contains(['\r', '\n', '\0'])) {
+            return Err(HayakuError::Other(format!(
+                "unsafe shim args for '{alias}': newlines are not allowed"
+            )));
+        }
+        platform::create_shim(&shims_dir, &paths.root, &target, alias, &expanded_args)?;
     }
     Ok(())
 }
@@ -31,7 +50,10 @@ pub fn create_app_shims(
 pub fn remove_app_shims(paths: &ScoopPaths, bins: &[BinSpec], global: bool) -> Result<()> {
     let shims_dir = paths.shims_dir(global);
     for bin in bins {
-        platform::remove_shim(&shims_dir, &bin.alias)?;
+        let Ok(alias) = validate_path_segment(&bin.alias, "shim alias") else {
+            continue;
+        };
+        platform::remove_shim(&shims_dir, alias)?;
     }
     Ok(())
 }

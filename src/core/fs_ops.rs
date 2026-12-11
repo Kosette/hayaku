@@ -113,6 +113,22 @@ pub fn normalize_rel_path(rel: &str) -> String {
     rel.replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR)
 }
 
+/// Validate that `name` is a single safe path segment (no `/`, `\`, `..`, `:`, empty, or control chars).
+pub fn validate_path_segment<'a>(name: &'a str, kind: &str) -> Result<&'a str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains(['/', '\\', ':', '\0', '\r', '\n'])
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(HayakuError::Other(format!(
+            "unsafe {kind} '{name}': must be a single valid path segment"
+        )));
+    }
+    Ok(trimmed)
+}
+
 /// Validate and join a manifest relative path onto `base`, rejecting `..`, root, or drive prefix traversal.
 pub fn safe_join_rel(base: &Path, rel: &str, kind: &str) -> Result<PathBuf> {
     use std::path::Component;
