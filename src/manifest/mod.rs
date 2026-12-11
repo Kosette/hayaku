@@ -17,20 +17,22 @@ pub struct ShortcutSpec {
 }
 
 impl ShortcutSpec {
-    pub fn from_raw_list(raw: &[Vec<String>]) -> Vec<Self> {
+    pub fn from_raw_list(raw: &[Vec<Option<String>>]) -> Vec<Self> {
         raw.iter()
             .filter_map(|items| {
-                let target = items.first()?.trim().to_string();
-                let name = items.get(1)?.trim().to_string();
+                let target = items.first()?.as_deref()?.trim().to_string();
+                let name = items.get(1)?.as_deref()?.trim().to_string();
                 if target.is_empty() || name.is_empty() {
                     return None;
                 }
                 let args = items
                     .get(2)
+                    .and_then(|s| s.as_deref())
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
                 let icon = items
                     .get(3)
+                    .and_then(|s| s.as_deref())
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
                 Some(Self {
@@ -66,6 +68,46 @@ impl StringOrVec {
             Self::Multiple(v) => v.clone(),
         }
     }
+
+    /// Resolve an `extract_dir` / `extract_to` value for URL index `idx`:
+    /// - A scalar string applies to all URLs.
+    /// - An array applies element `idx` only (out-of-bounds or empty/`.` returns `None`).
+    pub fn get_for_url(&self, idx: usize) -> Option<&str> {
+        let raw = match self {
+            Self::Single(s) => Some(s.as_str()),
+            Self::Multiple(v) => v.get(idx).map(String::as_str),
+        }?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "." {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+}
+
+fn merge_hook_scripts(top: Option<&StringOrVec>, arch: Option<&StringOrVec>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(t) = top {
+        out.extend(t.as_vec());
+    }
+    if let Some(a) = arch {
+        out.extend(a.as_vec());
+    }
+    out
+}
+
+/// Extract file stem cleanly even when a Windows manifest uses `\` on a Unix host.
+fn cross_platform_file_stem(target: &str) -> Option<String> {
+    let filename = target.rsplit(['/', '\\']).next()?;
+    if filename.is_empty() {
+        return None;
+    }
+    Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// Scoop `bin` entry: `"path/to/foo.exe"` or `["path/to/foo.exe", "alias", "--flag"]`.
@@ -80,28 +122,28 @@ impl BinEntry {
     pub fn to_spec(&self) -> Option<BinSpec> {
         match self {
             Self::Simple(target) => {
-                let alias = Path::new(target)
-                    .file_stem()
-                    .and_then(|s| s.to_str())?
-                    .to_string();
+                let target = target.trim();
+                if target.is_empty() {
+                    return None;
+                }
+                let alias = cross_platform_file_stem(target)?;
                 Some(BinSpec {
-                    target: target.clone(),
+                    target: target.to_string(),
                     alias,
                     args: Vec::new(),
                 })
             }
             Self::Detailed(items) => {
-                let target = items.first()?.clone();
+                let target = items.first()?.trim().to_string();
+                if target.is_empty() {
+                    return None;
+                }
                 let alias = items
                     .get(1)
+                    .map(|s| s.trim())
                     .filter(|s| !s.is_empty())
-                    .cloned()
-                    .or_else(|| {
-                        Path::new(&target)
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .map(|s| s.to_string())
-                    })?;
+                    .map(str::to_string)
+                    .or_else(|| cross_platform_file_stem(&target))?;
                 let args = if items.len() > 2 {
                     items[2..].to_vec()
                 } else {
@@ -128,18 +170,21 @@ pub struct BinSpec {
     pub args: Vec<String>,
 }
 
-/// Scoop `bin` field: single entry or array of entries.
+/// Scoop `bin` field: single string or array of entries (`String` or `[target, alias, args...]`).
+///
+/// NOTE: `Single` MUST be `String` (not `BinEntry`) so a JSON array of strings like
+/// `["foo.exe", "bar.exe"]` deserializes as `Multiple` (two shims), matching Scoop's spec.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum BinList {
-    Single(BinEntry),
+    Single(String),
     Multiple(Vec<BinEntry>),
 }
 
 impl BinList {
     pub fn to_specs(&self) -> Vec<BinSpec> {
         match self {
-            Self::Single(e) => e.to_spec().into_iter().collect(),
+            Self::Single(s) => BinEntry::Simple(s.clone()).to_spec().into_iter().collect(),
             Self::Multiple(v) => v.iter().filter_map(|e| e.to_spec()).collect(),
         }
     }
@@ -156,13 +201,24 @@ pub enum PersistEntry {
 impl PersistEntry {
     pub fn to_spec(&self) -> Option<PersistSpec> {
         match self {
-            Self::Simple(s) => Some(PersistSpec {
-                source: s.clone(),
-                target: s.clone(),
-            }),
+            Self::Simple(s) => {
+                let s = s.trim();
+                (!s.is_empty()).then(|| PersistSpec {
+                    source: s.to_string(),
+                    target: s.to_string(),
+                })
+            }
             Self::Mapped(v) => {
-                let source = v.first()?.clone();
-                let target = v.get(1).cloned().unwrap_or_else(|| source.clone());
+                let source = v.first()?.trim().to_string();
+                if source.is_empty() {
+                    return None;
+                }
+                let target = v
+                    .get(1)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| source.clone());
                 Some(PersistSpec { source, target })
             }
         }
@@ -175,17 +231,24 @@ pub struct PersistSpec {
     pub target: String,
 }
 
+/// Scoop `persist` field: single string or array of entries (`String` or `[source, target]`).
+///
+/// NOTE: `Single` MUST be `String` (not `PersistEntry`) so `["dir1", "dir2"]` deserializes
+/// as two independent persisted paths instead of a single `dir1 -> dir2` mapping.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PersistList {
-    Single(PersistEntry),
+    Single(String),
     Multiple(Vec<PersistEntry>),
 }
 
 impl PersistList {
     pub fn to_specs(&self) -> Vec<PersistSpec> {
         match self {
-            Self::Single(e) => e.to_spec().into_iter().collect(),
+            Self::Single(s) => PersistEntry::Simple(s.clone())
+                .to_spec()
+                .into_iter()
+                .collect(),
             Self::Multiple(v) => v.iter().filter_map(|e| e.to_spec()).collect(),
         }
     }
@@ -242,7 +305,7 @@ pub struct ArchSpec {
     #[serde(default)]
     pub bin: Option<BinList>,
     #[serde(default)]
-    pub shortcuts: Option<Vec<Vec<String>>>,
+    pub shortcuts: Option<Vec<Vec<Option<String>>>>,
     #[serde(default)]
     pub env_add_path: Option<StringOrVec>,
     #[serde(default)]
@@ -296,7 +359,7 @@ pub struct Manifest {
     #[serde(default)]
     pub bin: Option<BinList>,
     #[serde(default)]
-    pub shortcuts: Option<Vec<Vec<String>>>,
+    pub shortcuts: Option<Vec<Vec<Option<String>>>>,
     #[serde(default)]
     pub env_add_path: Option<StringOrVec>,
     #[serde(default)]
@@ -390,17 +453,13 @@ impl Manifest {
             .map(StringOrVec::as_vec)
             .unwrap_or_default();
 
-        let extract_dirs = arch_spec
+        let extract_dir_field = arch_spec
             .and_then(|a| a.extract_dir.as_ref())
-            .or(self.extract_dir.as_ref())
-            .map(StringOrVec::as_vec)
-            .unwrap_or_default();
+            .or(self.extract_dir.as_ref());
 
-        let extract_tos = arch_spec
+        let extract_to_field = arch_spec
             .and_then(|a| a.extract_to.as_ref())
-            .or(self.extract_to.as_ref())
-            .map(StringOrVec::as_vec)
-            .unwrap_or_default();
+            .or(self.extract_to.as_ref());
 
         let downloads = urls
             .into_iter()
@@ -408,26 +467,12 @@ impl Manifest {
             .map(|(i, raw_url)| {
                 let (fetch_url, filename) = parse_scoop_url(&raw_url);
                 let hash = hashes.get(i).cloned();
-                let extract_dir = extract_dirs
-                    .get(i)
-                    .or_else(|| {
-                        if extract_dirs.len() == 1 {
-                            extract_dirs.first()
-                        } else {
-                            None
-                        }
-                    })
-                    .cloned();
-                let extract_to = extract_tos
-                    .get(i)
-                    .or_else(|| {
-                        if extract_tos.len() == 1 {
-                            extract_tos.first()
-                        } else {
-                            None
-                        }
-                    })
-                    .cloned();
+                let extract_dir = extract_dir_field
+                    .and_then(|f| f.get_for_url(i))
+                    .map(str::to_string);
+                let extract_to = extract_to_field
+                    .and_then(|f| f.get_for_url(i))
+                    .map(str::to_string);
                 DownloadItem {
                     raw_url,
                     fetch_url,
@@ -470,29 +515,22 @@ impl Manifest {
             .map(PersistList::to_specs)
             .unwrap_or_default();
 
-        let pre_install = arch_spec
-            .and_then(|a| a.pre_install.as_ref())
-            .or(self.pre_install.as_ref())
-            .map(StringOrVec::as_vec)
-            .unwrap_or_default();
-
-        let post_install = arch_spec
-            .and_then(|a| a.post_install.as_ref())
-            .or(self.post_install.as_ref())
-            .map(StringOrVec::as_vec)
-            .unwrap_or_default();
-
-        let pre_uninstall = arch_spec
-            .and_then(|a| a.pre_uninstall.as_ref())
-            .or(self.pre_uninstall.as_ref())
-            .map(StringOrVec::as_vec)
-            .unwrap_or_default();
-
-        let post_uninstall = arch_spec
-            .and_then(|a| a.post_uninstall.as_ref())
-            .or(self.post_uninstall.as_ref())
-            .map(StringOrVec::as_vec)
-            .unwrap_or_default();
+        let pre_install = merge_hook_scripts(
+            self.pre_install.as_ref(),
+            arch_spec.and_then(|a| a.pre_install.as_ref()),
+        );
+        let post_install = merge_hook_scripts(
+            self.post_install.as_ref(),
+            arch_spec.and_then(|a| a.post_install.as_ref()),
+        );
+        let pre_uninstall = merge_hook_scripts(
+            self.pre_uninstall.as_ref(),
+            arch_spec.and_then(|a| a.pre_uninstall.as_ref()),
+        );
+        let post_uninstall = merge_hook_scripts(
+            self.post_uninstall.as_ref(),
+            arch_spec.and_then(|a| a.post_uninstall.as_ref()),
+        );
 
         let installer = arch_spec
             .and_then(|a| a.installer.clone())
@@ -822,5 +860,96 @@ mod tests {
             tricky.expand_str("$dir"),
             r"C:\Users\$app\scoop\apps\vscode\current"
         );
+    }
+
+    #[test]
+    fn test_bin_and_persist_list_parsing() {
+        let m = Manifest::parse_str(
+            r#"{
+              "version": "1.0.0",
+              "bin": ["bin\\foo.exe", "bar.exe", ["sub/app.exe", "myalias", "--cfg", "$persist_dir"]],
+              "persist": ["config", "logs", ["a/src", "dst"]]
+            }"#,
+            "test",
+        )
+        .unwrap();
+        let res = m.resolve_for_arch("64bit");
+
+        assert_eq!(res.bins.len(), 3);
+        assert_eq!(res.bins[0].alias, "foo");
+        assert_eq!(res.bins[1].alias, "bar");
+        assert_eq!(res.bins[2].alias, "myalias");
+        assert_eq!(res.bins[2].args, vec!["--cfg", "$persist_dir"]);
+
+        assert_eq!(res.persist.len(), 3);
+        assert_eq!(res.persist[0].source, "config");
+        assert_eq!(res.persist[0].target, "config");
+        assert_eq!(res.persist[1].source, "logs");
+        assert_eq!(res.persist[1].target, "logs");
+        assert_eq!(res.persist[2].source, "a/src");
+        assert_eq!(res.persist[2].target, "dst");
+
+        let single = Manifest::parse_str(
+            r#"{"version":"1.0.0","bin":"rg.exe","persist":"data"}"#,
+            "single",
+        )
+        .unwrap()
+        .resolve_for_arch("64bit");
+        assert_eq!(single.bins.len(), 1);
+        assert_eq!(single.bins[0].alias, "rg");
+        assert_eq!(single.persist.len(), 1);
+        assert_eq!(single.persist[0].target, "data");
+    }
+
+    #[test]
+    fn test_shortcuts_null_hooks_merge_and_extract_indexing() {
+        let m = Manifest::parse_str(
+            r#"{
+              "version": "2.0.0",
+              "url": ["https://example.com/a.zip", "https://example.com/b.zip"],
+              "extract_dir": "shared_dir",
+              "extract_to": ["", "plugins"],
+              "shortcuts": [["app.exe", "My App", null, "app.ico"]],
+              "pre_install": "echo top-pre",
+              "post_install": ["echo top-post"],
+              "architecture": {
+                "64bit": {
+                  "pre_install": "echo arch-pre",
+                  "post_install": "echo arch-post"
+                }
+              }
+            }"#,
+            "test",
+        )
+        .unwrap();
+        let res = m.resolve_for_arch("64bit");
+
+        assert_eq!(res.shortcuts.len(), 1);
+        assert_eq!(res.shortcuts[0].args, None);
+        assert_eq!(res.shortcuts[0].icon.as_deref(), Some("app.ico"));
+
+        // Scalar extract_dir broadcasts to all URLs; array extract_to maps by index
+        assert_eq!(res.downloads[0].extract_dir.as_deref(), Some("shared_dir"));
+        assert_eq!(res.downloads[1].extract_dir.as_deref(), Some("shared_dir"));
+        assert_eq!(res.downloads[0].extract_to, None);
+        assert_eq!(res.downloads[1].extract_to.as_deref(), Some("plugins"));
+
+        // Single-element array must NOT broadcast to URL[1]
+        let arr1 = Manifest::parse_str(
+            r#"{
+              "version": "2.0.0",
+              "url": ["https://example.com/a.zip", "https://example.com/b.zip"],
+              "extract_to": ["only-first"]
+            }"#,
+            "arr1",
+        )
+        .unwrap()
+        .resolve_for_arch("64bit");
+        assert_eq!(arr1.downloads[0].extract_to.as_deref(), Some("only-first"));
+        assert_eq!(arr1.downloads[1].extract_to, None);
+
+        // Top-level and arch-specific lifecycle scripts execute in order
+        assert_eq!(res.pre_install, vec!["echo top-pre", "echo arch-pre"]);
+        assert_eq!(res.post_install, vec!["echo top-post", "echo arch-post"]);
     }
 }

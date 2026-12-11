@@ -1,33 +1,10 @@
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
-use crate::core::fs_ops::remove_dir_parallel_safe;
+use crate::core::fs_ops::{remove_dir_parallel_safe, safe_join_rel};
 use crate::error::{HayakuError, Result};
 use crate::manifest::PersistSpec;
 use crate::platform;
-
-/// 校验并拼接相对路径，防止畸形 manifest 通过 `..` 或绝对路径越界。
-fn safe_join_rel(base: &Path, rel: &str) -> Result<PathBuf> {
-    let normalized = rel.replace('\\', "/");
-    let mut clean = PathBuf::new();
-    for comp in Path::new(&normalized).components() {
-        match comp {
-            Component::Normal(seg) => clean.push(seg),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(HayakuError::Other(format!(
-                    "unsafe persist path '{rel}': path traversal is not allowed"
-                )));
-            }
-        }
-    }
-    if clean.as_os_str().is_empty() {
-        return Err(HayakuError::Other(format!(
-            "invalid empty persist path '{rel}'"
-        )));
-    }
-    Ok(base.join(clean))
-}
 
 /// Link Scoop `persist` entries between `version_dir` and `persist_app_dir`.
 pub fn link_persist_entries(
@@ -41,8 +18,8 @@ pub fn link_persist_entries(
     fs::create_dir_all(persist_app_dir).map_err(|e| HayakuError::io_path(persist_app_dir, e))?;
 
     for spec in specs {
-        let src_path = safe_join_rel(version_dir, &spec.source)?;
-        let dst_path = safe_join_rel(persist_app_dir, &spec.target)?;
+        let src_path = safe_join_rel(version_dir, &spec.source, "persist")?;
+        let dst_path = safe_join_rel(persist_app_dir, &spec.target, "persist")?;
 
         if let Some(parent) = src_path.parent() {
             fs::create_dir_all(parent).map_err(|e| HayakuError::io_path(parent, e))?;
@@ -133,7 +110,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 /// Unlink all `persist` links in `version_dir` without touching `persist_app_dir`.
 pub fn unlink_persist_entries(version_dir: &Path, specs: &[PersistSpec]) -> Result<()> {
     for spec in specs {
-        let Ok(src_path) = safe_join_rel(version_dir, &spec.source) else {
+        let Ok(src_path) = safe_join_rel(version_dir, &spec.source, "persist") else {
             continue;
         };
         if platform::is_link(&src_path) {

@@ -56,6 +56,7 @@ pub async fn run(paths: &ScoopPaths, args: UninstallArgs) -> Result<()> {
 
         let app_dir = paths.app_dir(&inst.name, is_global);
         let current_dir = paths.app_current_dir(&inst.name, is_global);
+        let version_dir = paths.app_version_dir(&inst.name, &inst.version, is_global);
         let persist_app_dir = paths.app_persist_dir(&inst.name, is_global);
 
         let manifest_path = resolve_manifest_json(&inst.current_dir);
@@ -63,19 +64,28 @@ pub async fn run(paths: &ScoopPaths, args: UninstallArgs) -> Result<()> {
             .ok()
             .map(|m| m.resolve_for_arch(&inst.architecture));
 
+        // Per Scoop spec, `$dir` in `pre_uninstall`/`post_uninstall` points to the versioned dir.
+        let uninstall_dir = if version_dir.is_dir() {
+            version_dir
+        } else {
+            inst.current_dir.clone()
+        };
+
         let script_ctx = ScriptContext {
             app: inst.name.clone(),
             version: inst.version.clone(),
             bucket: inst.bucket.clone(),
             architecture: inst.architecture.clone(),
+            cmd: "uninstall".to_string(),
             global: is_global,
-            dir: inst.current_dir.clone(),
-            original_dir: inst.current_dir.clone(),
+            dir: uninstall_dir.clone(),
+            original_dir: uninstall_dir,
             persist_dir: persist_app_dir.clone(),
             scoop_dir: paths.root.clone(),
             global_dir: paths.global_root.clone(),
             buckets_dir: paths.buckets_dir(),
             cache_dir: paths.cache.clone(),
+            cfg_path: paths.config_path.clone(),
             manifest_path: manifest_path.is_file().then_some(manifest_path),
         };
 
@@ -96,7 +106,9 @@ pub async fn run(paths: &ScoopPaths, args: UninstallArgs) -> Result<()> {
                 &mut user_env_batch
             };
             for rel in &res.env_add_path {
-                env_batch.remove_path(&resolve_env_path(&current_dir, rel));
+                if let Some(p) = resolve_env_path(&current_dir, rel) {
+                    env_batch.remove_path(&p);
+                }
             }
             for k in res.env_set.keys() {
                 env_batch.remove_var(k);

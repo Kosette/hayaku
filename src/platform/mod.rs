@@ -19,6 +19,7 @@ pub struct ScriptContext {
     pub version: String,
     pub bucket: Option<String>,
     pub architecture: String,
+    pub cmd: String,
     pub global: bool,
     pub dir: PathBuf,
     pub original_dir: PathBuf,
@@ -27,6 +28,7 @@ pub struct ScriptContext {
     pub global_dir: PathBuf,
     pub buckets_dir: PathBuf,
     pub cache_dir: PathBuf,
+    pub cfg_path: PathBuf,
     pub manifest_path: Option<PathBuf>,
 }
 

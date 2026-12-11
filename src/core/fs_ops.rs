@@ -113,13 +113,38 @@ pub fn normalize_rel_path(rel: &str) -> String {
     rel.replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR)
 }
 
-/// Resolve a Scoop `env_add_path` entry relative to `current_dir`.
-pub fn resolve_env_path(current_dir: &Path, rel: &str) -> PathBuf {
+/// Validate and join a manifest relative path onto `base`, rejecting `..`, root, or drive prefix traversal.
+pub fn safe_join_rel(base: &Path, rel: &str, kind: &str) -> Result<PathBuf> {
+    use std::path::Component;
+
+    let normalized = rel.trim().replace('\\', "/");
+    let mut clean = PathBuf::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(HayakuError::Other(format!(
+                    "unsafe {kind} path '{rel}': path traversal is not allowed"
+                )));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(HayakuError::Other(format!(
+            "invalid empty {kind} path '{rel}'"
+        )));
+    }
+    Ok(base.join(clean))
+}
+
+/// Resolve a Scoop `env_add_path` entry relative to `current_dir`, rejecting traversal outside `current_dir`.
+pub fn resolve_env_path(current_dir: &Path, rel: &str) -> Option<PathBuf> {
     let trimmed = rel.trim();
     if trimmed.is_empty() || trimmed == "." {
-        current_dir.to_path_buf()
+        Some(current_dir.to_path_buf())
     } else {
-        current_dir.join(normalize_rel_path(trimmed))
+        safe_join_rel(current_dir, trimmed, "env_add_path").ok()
     }
 }
 

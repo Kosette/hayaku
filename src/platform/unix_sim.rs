@@ -209,7 +209,8 @@ pub async fn run_lifecycle_scripts(
         .map_err(|e| HayakuError::io_path(&log_path, e))?;
     writeln!(
         f,
-        "phase={phase} app={} version={} dir={} scripts={}",
+        "phase={phase} cmd={} app={} version={} dir={} scripts={}",
+        ctx.cmd,
         ctx.app,
         ctx.version,
         ctx.dir.display(),

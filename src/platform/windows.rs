@@ -358,6 +358,11 @@ pub async fn run_lifecycle_scripts(
         .as_deref()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let modules_dir = if ctx.global {
+        ctx.global_dir.join("modules")
+    } else {
+        ctx.scoop_dir.join("modules")
+    };
 
     // 注入 Scoop 标准变量 + 高频轻量辅助函数（保持默认 ErrorActionPreference=Continue 以兼容现有清单）
     let prelude = format!(
@@ -365,6 +370,7 @@ pub async fn run_lifecycle_scripts(
 $version = '{version}'
 $bucket = '{bucket}'
 $architecture = '{arch}'
+$cmd = '{cmd}'
 $global = ${global}
 $dir = '{dir}'
 $original_dir = '{orig_dir}'
@@ -373,6 +379,8 @@ $scoopdir = '{scoop_dir}'
 $globaldir = '{global_dir}'
 $bucketsdir = '{buckets_dir}'
 $cachedir = '{cache_dir}'
+$modulesdir = '{modules_dir}'
+$cfgpath = '{cfg_path}'
 $manifest = $null
 foreach ($mfp in @('{manifest_path}', (Join-Path $dir 'scoop-manifest.json'), (Join-Path $dir 'manifest.json'))) {{
     if ($mfp -and (Test-Path -LiteralPath $mfp)) {{
@@ -398,6 +406,7 @@ function is_admin() {{
         version = ps_escape(&ctx.version),
         bucket = ps_escape(ctx.bucket.as_deref().unwrap_or("")),
         arch = ps_escape(&ctx.architecture),
+        cmd = ps_escape(&ctx.cmd),
         global = if ctx.global { "true" } else { "false" },
         dir = ps_escape(&ctx.dir.to_string_lossy()),
         orig_dir = ps_escape(&ctx.original_dir.to_string_lossy()),
@@ -406,6 +415,8 @@ function is_admin() {{
         global_dir = ps_escape(&ctx.global_dir.to_string_lossy()),
         buckets_dir = ps_escape(&ctx.buckets_dir.to_string_lossy()),
         cache_dir = ps_escape(&ctx.cache_dir.to_string_lossy()),
+        modules_dir = ps_escape(&modules_dir.to_string_lossy()),
+        cfg_path = ps_escape(&ctx.cfg_path.to_string_lossy()),
         manifest_path = ps_escape(&manifest_path_str),
     );
 

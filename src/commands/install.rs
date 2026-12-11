@@ -364,9 +364,9 @@ async fn install_single_node(
         let mut pending = env_changes.lock().unwrap();
         let current_dir = paths.app_current_dir(&node.name, opts.global);
         for rel in &old_m.env_add_path {
-            pending
-                .remove_paths
-                .push(resolve_env_path(&current_dir, rel));
+            if let Some(p) = resolve_env_path(&current_dir, rel) {
+                pending.remove_paths.push(p);
+            }
         }
         for k in old_m.env_set.keys() {
             pending.remove_vars.push(k.clone());
@@ -402,6 +402,11 @@ async fn install_single_node(
         version: node.resolved.version.clone(),
         bucket: node.bucket.clone(),
         architecture: node.resolved.architecture.clone(),
+        cmd: if opts.is_update {
+            "update".to_string()
+        } else {
+            "install".to_string()
+        },
         global: opts.global,
         dir: version_dir.clone(),
         original_dir: version_dir.clone(),
@@ -410,6 +415,7 @@ async fn install_single_node(
         global_dir: paths.global_root.clone(),
         buckets_dir: paths.buckets_dir(),
         cache_dir: paths.cache.clone(),
+        cfg_path: paths.config_path.clone(),
         manifest_path: Some(node.manifest_path.clone()),
     };
 
@@ -442,7 +448,13 @@ async fn install_single_node(
     swap_current_link(&app_dir, &version_dir)?;
 
     // Create shims and shortcuts pointing through `current/`
-    create_app_shims(paths, &node.name, &node.resolved.bins, opts.global)?;
+    create_app_shims(
+        paths,
+        &node.name,
+        &node.resolved.version,
+        &node.resolved.bins,
+        opts.global,
+    )?;
     create_app_shortcuts(
         paths,
         &node.name,
@@ -459,7 +471,9 @@ async fn install_single_node(
     if !node.resolved.env_add_path.is_empty() || !node.resolved.env_set.is_empty() {
         let mut pending = env_changes.lock().unwrap();
         for rel in &node.resolved.env_add_path {
-            pending.add_paths.push(resolve_env_path(&current_dir, rel));
+            if let Some(p) = resolve_env_path(&current_dir, rel) {
+                pending.add_paths.push(p);
+            }
         }
         for (k, v) in &node.resolved.env_set {
             pending.set_vars.push((k.clone(), var_ctx.expand_str(v)));

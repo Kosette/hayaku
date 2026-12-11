@@ -94,10 +94,10 @@ async fn test_install_zip_extract_dir_shims_env_hooks_and_cache_hit() {
     );
     assert!(sim_env["vars"]["HELLO_HOME"].is_string());
 
-    // Verify hooks ran
+    // Verify hooks ran with cmd=install
     let hooks_log = fs::read_to_string(env.root.join(".sim_hooks.log")).unwrap();
-    assert!(hooks_log.contains("phase=pre_install app=hello"));
-    assert!(hooks_log.contains("phase=post_install app=hello"));
+    assert!(hooks_log.contains("phase=pre_install cmd=install app=hello"));
+    assert!(hooks_log.contains("phase=post_install cmd=install app=hello"));
 
     // Modify persisted file through current/data
     fs::write(current.join("data/user.txt"), "precious-user-state").unwrap();
@@ -443,5 +443,127 @@ async fn test_uninstall_global_app_without_global_flag_cleans_global_env_and_sho
     assert!(
         global_env_after["path"].as_array().unwrap().is_empty(),
         "global PATH entry must be removed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_multi_url_extract_to_array_bin_persist_and_uninstall_hooks() {
+    let env = MockScoopEnv::new();
+
+    let (core_zip, core_hash) = build_zip(&[
+        ("Core-1.0/bin/a.sh", b"#!/bin/sh\necho \"a:$*\"\n", 0o755),
+        ("Core-1.0/bin/b.sh", b"#!/bin/sh\necho \"b:$*\"\n", 0o755),
+        ("Core-1.0/cfg/app.conf", b"default-cfg", 0o644),
+        ("Core-1.0/logs/init.log", b"default-log", 0o644),
+    ]);
+    let (plugin_zip, plugin_hash) = build_zip(&[("Plugin-Dir/ext.txt", b"plugin-ok", 0o644)]);
+
+    let mut files = HashMap::new();
+    files.insert("/core.zip".to_string(), core_zip);
+    files.insert("/plugin.zip".to_string(), plugin_zip);
+    let server = MockHttpServer::start(files).await;
+
+    let manifest = format!(
+        r#"{{
+  "version": "1.0.0",
+  "url": ["{core_url}", "{plugin_url}"],
+  "hash": ["sha256:{core_hash}", "sha256:{plugin_hash}"],
+  "extract_dir": ["core-1.0", "plugin-dir"],
+  "extract_to": ["", "plugins"],
+  "bin": [
+    "bin/a.sh",
+    "bin/b.sh",
+    ["bin/a.sh", "a-cfg", "$persist_dir/cfg"]
+  ],
+  "persist": ["cfg", "logs"],
+  "pre_uninstall": "echo pre-un",
+  "post_uninstall": "echo post-un"
+}}"#,
+        core_url = server.url("/core.zip"),
+        plugin_url = server.url("/plugin.zip")
+    );
+    env.write_manifest("main", "suite", &manifest);
+
+    let out = env.run_hk(&["install", "suite"]);
+    assert!(
+        out.status.success(),
+        "install suite failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let current = env.root.join("apps/suite/current");
+    assert!(current.join("bin/a.sh").is_file());
+    assert!(current.join("bin/b.sh").is_file());
+    assert_eq!(
+        fs::read_to_string(current.join("plugins/ext.txt")).unwrap(),
+        "plugin-ok"
+    );
+
+    // Regression: string array `bin: ["bin/a.sh", "bin/b.sh", ...]` must create ALL 3 shims
+    let out_a = Command::new(env.root.join("shims/a")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out_a.stdout).trim(), "a:");
+    let out_b = Command::new(env.root.join("shims/b")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out_b.stdout).trim(), "b:");
+
+    // Regression: shim args must expand `$persist_dir`
+    let out_acfg = Command::new(env.root.join("shims/a-cfg")).output().unwrap();
+    let expected_cfg = env.root.join("persist/suite/cfg");
+    assert_eq!(
+        String::from_utf8_lossy(&out_acfg.stdout).trim(),
+        format!("a:{}", expected_cfg.display())
+    );
+
+    // Regression: string array `persist: ["cfg", "logs"]` must persist BOTH directories separately
+    assert_eq!(
+        fs::read_to_string(env.root.join("persist/suite/cfg/app.conf")).unwrap(),
+        "default-cfg"
+    );
+    assert_eq!(
+        fs::read_to_string(env.root.join("persist/suite/logs/init.log")).unwrap(),
+        "default-log"
+    );
+
+    // Uninstall and verify hooks receive `cmd=uninstall` and versioned `$dir` (NOT `current`)
+    let out = env.run_hk(&["uninstall", "suite"]);
+    assert!(
+        out.status.success(),
+        "uninstall suite failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let hooks_log = fs::read_to_string(env.root.join(".sim_hooks.log")).unwrap();
+    let versioned_dir = env.root.join("apps/suite/1.0.0");
+    assert!(
+        hooks_log.contains(&format!(
+            "phase=pre_uninstall cmd=uninstall app=suite version=1.0.0 dir={}",
+            versioned_dir.display()
+        )),
+        "expected versioned dir and cmd=uninstall in pre_uninstall, got: {hooks_log}"
+    );
+    assert!(
+        hooks_log.contains(&format!(
+            "phase=post_uninstall cmd=uninstall app=suite version=1.0.0 dir={}",
+            versioned_dir.display()
+        )),
+        "expected versioned dir and cmd=uninstall in post_uninstall, got: {hooks_log}"
+    );
+
+    // Security regression: unsafe `extract_to` traversal must be rejected
+    let evil_manifest = format!(
+        r#"{{
+  "version": "1.0.0",
+  "url": "{plugin_url}",
+  "hash": "sha256:{plugin_hash}",
+  "extract_to": "../escape"
+}}"#,
+        plugin_url = server.url("/plugin.zip")
+    );
+    env.write_manifest("main", "evil-extract", &evil_manifest);
+    let out = env.run_hk(&["install", "evil-extract"]);
+    assert!(!out.status.success(), "unsafe extract_to must fail");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unsafe extract_to path"),
+        "expected path traversal rejection, got: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }

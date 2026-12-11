@@ -3,6 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::path::{Component, Path, PathBuf};
 
+use crate::core::fs_ops::{remove_dir_parallel_safe, safe_join_rel, unique_temp_suffix};
 use crate::error::{HayakuError, Result};
 
 /// Extract an archive (or place a standalone binary) into `dest_dir`,
@@ -14,8 +15,11 @@ pub fn extract_archive(
     extract_dir: Option<&str>,
     extract_to: Option<&str>,
 ) -> Result<()> {
-    let target_dir = match extract_to.filter(|s| !s.is_empty()) {
-        Some(sub) => dest_dir.join(sub),
+    let target_dir = match extract_to
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".")
+    {
+        Some(sub) => safe_join_rel(dest_dir, sub, "extract_to")?,
         None => dest_dir.to_path_buf(),
     };
     fs::create_dir_all(&target_dir).map_err(|e| HayakuError::io_path(&target_dir, e))?;
@@ -68,7 +72,7 @@ pub fn extract_archive(
     } else if lower.ends_with(".7z") {
         extract_7z(archive_path, &target_dir, norm_prefix.as_deref())
     } else if lower.ends_with(".msi") {
-        extract_msi(archive_path, &target_dir)
+        extract_msi(archive_path, &target_dir, norm_prefix.as_deref())
     } else {
         // Standalone file / binary (e.g., .exe, .sh, .jar, etc.)
         let out_path = target_dir.join(logical_filename);
@@ -90,22 +94,29 @@ pub fn extract_archive(
 
 fn normalize_extract_prefix(extract_dir: Option<&str>) -> Option<String> {
     extract_dir
-        .map(|s| s.replace('\\', "/").trim_matches('/').to_string())
-        .filter(|s| !s.is_empty())
+        .map(|s| s.trim().replace('\\', "/").trim_matches('/').to_string())
+        .filter(|s| !s.is_empty() && s != ".")
 }
 
-/// Strip `extract_dir` prefix and validate path has no traversal components (`..` / root).
+/// Strip `extract_dir` prefix (ASCII case-insensitive, matching Windows Scoop) and validate path has no traversal components.
 fn map_entry_path(raw: &Path, extract_prefix: Option<&str>) -> Option<PathBuf> {
     let normalized = raw.to_string_lossy().replace('\\', "/");
     let trimmed = normalized.trim_start_matches("./").trim_start_matches('/');
 
     let relative = match extract_prefix {
         Some(prefix) => {
-            if trimmed == prefix {
+            if trimmed.eq_ignore_ascii_case(prefix) {
                 return None;
             }
-            let with_slash = format!("{prefix}/");
-            trimmed.strip_prefix(&with_slash)?
+            let prefix_len = prefix.len();
+            if trimmed.len() <= prefix_len
+                || !trimmed.is_char_boundary(prefix_len)
+                || !trimmed[..prefix_len].eq_ignore_ascii_case(prefix)
+                || trimmed.as_bytes()[prefix_len] != b'/'
+            {
+                return None;
+            }
+            &trimmed[prefix_len + 1..]
         }
         None => trimmed,
     };
@@ -223,7 +234,7 @@ fn extract_tar_reader<R: io::Read>(
 
 fn extract_7z(archive_path: &Path, dest_dir: &Path, extract_prefix: Option<&str>) -> Result<()> {
     let work_dir = if extract_prefix.is_some() {
-        dest_dir.join(".7z_staging")
+        dest_dir.join(format!(".extract_staging.{}", unique_temp_suffix()))
     } else {
         dest_dir.to_path_buf()
     };
@@ -241,6 +252,9 @@ fn extract_7z(archive_path: &Path, dest_dir: &Path, extract_prefix: Option<&str>
         match status {
             Ok(out) if out.status.success() => {}
             _ => {
+                if extract_prefix.is_some() {
+                    let _ = remove_dir_parallel_safe(&work_dir);
+                }
                 return Err(HayakuError::Extract {
                     archive: archive_path.display().to_string(),
                     message: format!("native 7z failed ({native_err}) and external 7z unavailable"),
@@ -250,45 +264,132 @@ fn extract_7z(archive_path: &Path, dest_dir: &Path, extract_prefix: Option<&str>
     }
 
     if let Some(prefix) = extract_prefix {
-        let src_sub = work_dir.join(prefix);
-        if src_sub.is_dir() {
-            for entry in fs::read_dir(&src_sub).map_err(|e| HayakuError::io_path(&src_sub, e))? {
-                let entry = entry?;
-                let target = dest_dir.join(entry.file_name());
-                fs::rename(entry.path(), &target).map_err(|e| HayakuError::io_path(&target, e))?;
-            }
-        }
-        let _ = crate::core::fs_ops::remove_dir_parallel_safe(&work_dir);
+        let res = move_extracted_subdir(&work_dir, dest_dir, prefix, archive_path);
+        let _ = remove_dir_parallel_safe(&work_dir);
+        res?;
     }
     Ok(())
 }
 
-fn extract_msi(archive_path: &Path, dest_dir: &Path) -> Result<()> {
+/// Locate `prefix` under `work_dir` (ASCII case-insensitive) and merge-move its children into `dest_dir`.
+fn move_extracted_subdir(
+    work_dir: &Path,
+    dest_dir: &Path,
+    prefix: &str,
+    archive_path: &Path,
+) -> Result<()> {
+    let Some(src_sub) = find_subdir_ci(work_dir, prefix) else {
+        return Err(HayakuError::Extract {
+            archive: archive_path.display().to_string(),
+            message: format!("extract_dir '{prefix}' not found in archive"),
+        });
+    };
+
+    for entry in fs::read_dir(&src_sub).map_err(|e| HayakuError::io_path(&src_sub, e))? {
+        let entry = entry?;
+        let target = dest_dir.join(entry.file_name());
+        merge_move_entry(&entry.path(), &target)?;
+    }
+    Ok(())
+}
+
+/// Resolve a relative multi-segment directory path under `base` using ASCII case-insensitive matching.
+fn find_subdir_ci(base: &Path, rel_prefix: &str) -> Option<PathBuf> {
+    let mut current = base.to_path_buf();
+    for seg in rel_prefix.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        if seg == ".." {
+            return None;
+        }
+        let direct = current.join(seg);
+        if direct.is_dir() {
+            current = direct;
+            continue;
+        }
+        let matched = fs::read_dir(&current)
+            .ok()?
+            .filter_map(|e| e.ok())
+            .find(|e| {
+                e.path().is_dir()
+                    && e.file_name()
+                        .to_str()
+                        .map(|n| n.eq_ignore_ascii_case(seg))
+                        .unwrap_or(false)
+            })?;
+        current = matched.path();
+    }
+    current.is_dir().then_some(current)
+}
+
+/// Move `src` into `dst`, recursively merging subdirectories when `dst` already exists.
+fn merge_move_entry(src: &Path, dst: &Path) -> Result<()> {
+    if !dst.exists() {
+        return fs::rename(src, dst).map_err(|e| HayakuError::io_path(dst, e));
+    }
+
+    if src.is_dir() && dst.is_dir() {
+        for entry in fs::read_dir(src).map_err(|e| HayakuError::io_path(src, e))? {
+            let entry = entry?;
+            merge_move_entry(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        let _ = fs::remove_dir(src);
+        Ok(())
+    } else {
+        if dst.is_dir() {
+            remove_dir_parallel_safe(dst)?;
+        } else {
+            fs::remove_file(dst).map_err(|e| HayakuError::io_path(dst, e))?;
+        }
+        fs::rename(src, dst).map_err(|e| HayakuError::io_path(dst, e))
+    }
+}
+
+fn extract_msi(archive_path: &Path, dest_dir: &Path, extract_prefix: Option<&str>) -> Result<()> {
     #[cfg(windows)]
     {
+        let work_dir = if extract_prefix.is_some() {
+            dest_dir.join(format!(".extract_staging.{}", unique_temp_suffix()))
+        } else {
+            dest_dir.to_path_buf()
+        };
+        fs::create_dir_all(&work_dir).map_err(|e| HayakuError::io_path(&work_dir, e))?;
+
         let status = std::process::Command::new("msiexec.exe")
             .args([
                 "/a",
                 &archive_path.to_string_lossy(),
                 "/qn",
-                &format!("TARGETDIR={}", dest_dir.display()),
+                &format!("TARGETDIR={}", work_dir.display()),
             ])
             .status()
-            .map_err(|e| HayakuError::ExternalTool {
-                tool: "msiexec.exe".into(),
-                message: e.to_string(),
+            .map_err(|e| {
+                if extract_prefix.is_some() {
+                    let _ = remove_dir_parallel_safe(&work_dir);
+                }
+                HayakuError::ExternalTool {
+                    tool: "msiexec.exe".into(),
+                    message: e.to_string(),
+                }
             })?;
         if !status.success() {
+            if extract_prefix.is_some() {
+                let _ = remove_dir_parallel_safe(&work_dir);
+            }
             return Err(HayakuError::ExternalTool {
                 tool: "msiexec.exe".into(),
                 message: format!("exited with {status}"),
             });
         }
+
+        if let Some(prefix) = extract_prefix {
+            let res = move_extracted_subdir(&work_dir, dest_dir, prefix, archive_path);
+            let _ = remove_dir_parallel_safe(&work_dir);
+            res?;
+        }
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        let _ = dest_dir;
+        let _ = (dest_dir, extract_prefix);
         Err(HayakuError::Extract {
             archive: archive_path.display().to_string(),
             message: "MSI extraction requires Windows msiexec.exe".into(),
