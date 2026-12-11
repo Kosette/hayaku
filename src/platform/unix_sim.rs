@@ -108,6 +108,7 @@ pub struct EnvBatchImpl {
     state_file: PathBuf,
     add_paths: Vec<String>,
     remove_paths: Vec<String>,
+    add_psmodule_paths: Vec<String>,
     set_vars: BTreeMap<String, String>,
     remove_vars: Vec<String>,
 }
@@ -123,6 +124,7 @@ impl EnvBatchImpl {
             state_file: scoop_root.join(name),
             add_paths: Vec::new(),
             remove_paths: Vec::new(),
+            add_psmodule_paths: Vec::new(),
             set_vars: BTreeMap::new(),
             remove_vars: Vec::new(),
         }
@@ -136,6 +138,11 @@ impl EnvBatchImpl {
         self.remove_paths.push(path.to_string_lossy().into_owned());
     }
 
+    pub fn add_psmodule_path(&mut self, path: &Path) {
+        self.add_psmodule_paths
+            .push(path.to_string_lossy().into_owned());
+    }
+
     pub fn set_var(&mut self, key: &str, value: &str) {
         self.set_vars.insert(key.to_string(), value.to_string());
     }
@@ -147,6 +154,7 @@ impl EnvBatchImpl {
     pub fn commit(self) -> Result<()> {
         if self.add_paths.is_empty()
             && self.remove_paths.is_empty()
+            && self.add_psmodule_paths.is_empty()
             && self.set_vars.is_empty()
             && self.remove_vars.is_empty()
         {
@@ -178,6 +186,22 @@ impl EnvBatchImpl {
         }
         for (k, v) in self.set_vars {
             state.vars.insert(k, v);
+        }
+        if !self.add_psmodule_paths.is_empty() {
+            let existing = state.vars.get("PSModulePath").cloned().unwrap_or_default();
+            let mut entries: Vec<String> = existing
+                .split(':')
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .collect();
+            for add in &self.add_psmodule_paths {
+                if !entries.iter().any(|p| p == add) {
+                    entries.push(add.clone());
+                }
+            }
+            state
+                .vars
+                .insert("PSModulePath".to_string(), entries.join(":"));
         }
 
         let tmp = self.state_file.with_extension("json.tmp");
@@ -215,6 +239,35 @@ pub async fn run_lifecycle_scripts(
         ctx.version,
         ctx.dir.display(),
         scripts.join(" ; ")
+    )
+    .map_err(|e| HayakuError::io_path(&log_path, e))?;
+    Ok(())
+}
+
+pub async fn run_installer_file(
+    phase: &str,
+    file_path: &Path,
+    args: &[String],
+    work_dir: &Path,
+    ctx: &ScriptContext,
+) -> Result<()> {
+    let log_path = ctx.scoop_dir.join(".sim_hooks.log");
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| HayakuError::io_path(&log_path, e))?;
+    writeln!(
+        f,
+        "phase={phase}_file cmd={} app={} file={} args={} dir={}",
+        ctx.cmd,
+        ctx.app,
+        file_path.display(),
+        args.join(" "),
+        work_dir.display()
     )
     .map_err(|e| HayakuError::io_path(&log_path, e))?;
     Ok(())

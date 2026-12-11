@@ -1,6 +1,6 @@
 mod common;
 
-use common::{MockHttpServer, MockScoopEnv, build_tar_gz, build_zip};
+use common::{MockHttpServer, MockScoopEnv, build_gz, build_tar_gz, build_zip};
 use std::collections::HashMap;
 use std::fs;
 use std::process::Command;
@@ -565,5 +565,166 @@ async fn test_multi_url_extract_to_array_bin_persist_and_uninstall_hooks() {
         String::from_utf8_lossy(&out.stderr).contains("unsafe extract_to path"),
         "expected path traversal rejection, got: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_batch2_installer_suggest_psmodule_gz_cookie_and_innosetup() {
+    let env = MockScoopEnv::new();
+
+    let (gz_bytes, gz_hash) = build_gz(b"#!/bin/sh\necho \"from-gz:$*\"\n");
+    let setup_bytes = b"fake-setup-binary".to_vec();
+    let setup_hash = common::sha256_hex(&setup_bytes);
+    let (helper_zip, helper_hash) = build_zip(&[("helper.txt", b"ok", 0o644)]);
+
+    let mut files = HashMap::new();
+    files.insert("/mycli.sh.gz".to_string(), gz_bytes);
+    files.insert("/my-setup.exe".to_string(), setup_bytes);
+    files.insert("/helper.zip".to_string(), helper_zip);
+    let server = MockHttpServer::start(files).await;
+
+    // 1. Single-file .gz + cookie + psmodule + suggest + installer.file (keep=false) + uninstaller.file
+    let manifest = format!(
+        r#"{{
+  "version": "1.0.0",
+  "url": ["{gz_url}", "{setup_url}"],
+  "hash": ["sha256:{gz_hash}", "sha256:{setup_hash}"],
+  "cookie": {{ "license": "accepted" }},
+  "bin": "mycli.sh",
+  "psmodule": {{ "name": "MyMod" }},
+  "suggest": {{ "Helper": ["main/opt-helper"] }},
+  "installer": {{
+    "args": ["/S", "/SRC=$fname", "/DIR=$dir", "/ARCH=$architecture"],
+    "keep": false
+  }},
+  "uninstaller": {{
+    "file": "mycli.sh",
+    "args": ["--clean", "$dir"]
+  }}
+}}"#,
+        gz_url = server.url("/mycli.sh.gz"),
+        setup_url = server.url("/my-setup.exe"),
+    );
+    env.write_manifest("main", "batch2app", &manifest);
+    env.write_manifest(
+        "main",
+        "opt-helper",
+        &format!(
+            r#"{{"version":"1.0.0","url":"{}","hash":"sha256:{helper_hash}"}}"#,
+            server.url("/helper.zip")
+        ),
+    );
+
+    let out = env.run_hk(&["install", "batch2app"]);
+    assert!(
+        out.status.success(),
+        "install batch2app failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let install_stdout = String::from_utf8_lossy(&out.stdout);
+
+    // Verify HTTP Cookie header was sent to server
+    assert!(
+        server
+            .last_cookies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.contains("license=accepted")),
+        "expected Cookie header 'license=accepted' to be sent"
+    );
+
+    // Verify single-file .gz decompressed to executable mycli.sh and shim works
+    let current = env.root.join("apps/batch2app/current");
+    assert!(current.join("mycli.sh").is_file());
+    let shim_out = Command::new(env.root.join("shims/mycli"))
+        .arg("hi")
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&shim_out.stdout).trim(),
+        "from-gz:hi"
+    );
+
+    // Verify installer.file ran with expanded $fname/$dir/$architecture AND deleted my-setup.exe (keep=false)
+    assert!(
+        !current.join("my-setup.exe").exists(),
+        "installer file should be removed when keep=false"
+    );
+    let hooks_log = fs::read_to_string(env.root.join(".sim_hooks.log")).unwrap();
+    let vdir = env.root.join("apps/batch2app/1.0.0");
+    assert!(
+        hooks_log.contains(&format!(
+            "phase=installer_file cmd=install app=batch2app file={} args=/S /SRC=my-setup.exe /DIR={}",
+            vdir.join("my-setup.exe").display(),
+            vdir.display()
+        )),
+        "expected installer_file log entry, got: {hooks_log}"
+    );
+
+    // Verify psmodule symlink created & PSModulePath recorded
+    let mod_link = env.root.join("modules/MyMod");
+    assert!(mod_link.join("mycli.sh").is_file());
+    let sim_env: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(env.root.join(".sim_env.json")).unwrap()).unwrap();
+    assert!(
+        sim_env["vars"]["PSModulePath"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&env.root.join("modules").to_string_lossy().to_string()),
+        "expected PSModulePath to contain scoop modules dir"
+    );
+
+    // Verify suggest displayed on install and exposed in `hk info --json`
+    assert!(
+        install_stdout.contains("suggests installing")
+            && install_stdout.contains("main/opt-helper"),
+        "expected suggest output on install, got: {install_stdout}"
+    );
+    let info_out = env.run_hk(&["info", "batch2app", "--json"]);
+    assert!(info_out.status.success());
+    let info_json: serde_json::Value = serde_json::from_slice(&info_out.stdout).unwrap();
+    assert_eq!(info_json["suggestions"]["Helper"][0], "main/opt-helper");
+
+    // Installing opt-helper fulfills the suggestion on subsequent force reinstall
+    assert!(env.run_hk(&["install", "opt-helper"]).status.success());
+    let reinstall_out = env.run_hk(&["install", "--force", "batch2app"]);
+    assert!(reinstall_out.status.success());
+    assert!(
+        !String::from_utf8_lossy(&reinstall_out.stdout).contains("suggests installing"),
+        "fulfilled suggestion should not be shown again"
+    );
+
+    // Uninstall verifies uninstaller.file runs and psmodule link is removed
+    let un_out = env.run_hk(&["uninstall", "batch2app"]);
+    assert!(
+        un_out.status.success(),
+        "uninstall batch2app failed: {}",
+        String::from_utf8_lossy(&un_out.stderr)
+    );
+    assert!(
+        !mod_link.exists(),
+        "psmodule link should be removed on uninstall"
+    );
+    let hooks_after = fs::read_to_string(env.root.join(".sim_hooks.log")).unwrap();
+    assert!(
+        hooks_after.contains("phase=uninstaller_file cmd=uninstall app=batch2app"),
+        "expected uninstaller_file execution on uninstall, got: {hooks_after}"
+    );
+
+    // 2. innosetup: true without innounp installed gives actionable error
+    let inno_manifest = format!(
+        r#"{{"version":"1.0.0","url":"{}","hash":"sha256:{setup_hash}","innosetup":true}}"#,
+        server.url("/my-setup.exe")
+    );
+    env.write_manifest("main", "inno-app", &inno_manifest);
+    let inno_out = env.run_hk_with_env(&["install", "inno-app"], &[("PATH", "")]);
+    assert!(!inno_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&inno_out.stderr)
+            .contains("InnoSetup extraction requires 'innounp'"),
+        "expected actionable innounp error, got: {}",
+        String::from_utf8_lossy(&inno_out.stderr)
     );
 }

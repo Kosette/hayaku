@@ -6,16 +6,25 @@ use std::path::{Component, Path, PathBuf};
 use crate::core::fs_ops::{remove_dir_parallel_safe, safe_join_rel, unique_temp_suffix};
 use crate::error::{HayakuError, Result};
 
+/// Options controlling archive extraction behavior.
+#[derive(Debug, Clone, Copy)]
+pub struct ExtractOptions<'a> {
+    pub extract_dir: Option<&'a str>,
+    pub extract_to: Option<&'a str>,
+    pub innosetup: bool,
+    pub shim_dirs: &'a [PathBuf],
+}
+
 /// Extract an archive (or place a standalone binary) into `dest_dir`,
 /// stripping `extract_dir` inline where possible and rejecting path traversal (zip-slip).
 pub fn extract_archive(
     archive_path: &Path,
     logical_filename: &str,
     dest_dir: &Path,
-    extract_dir: Option<&str>,
-    extract_to: Option<&str>,
+    opts: ExtractOptions<'_>,
 ) -> Result<()> {
-    let target_dir = match extract_to
+    let target_dir = match opts
+        .extract_to
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != ".")
     {
@@ -25,9 +34,16 @@ pub fn extract_archive(
     fs::create_dir_all(&target_dir).map_err(|e| HayakuError::io_path(&target_dir, e))?;
 
     let lower = logical_filename.to_ascii_lowercase();
-    let norm_prefix = normalize_extract_prefix(extract_dir);
+    let norm_prefix = normalize_extract_prefix(opts.extract_dir);
 
-    if lower.ends_with(".zip") || lower.ends_with(".nupkg") {
+    if opts.innosetup && lower.ends_with(".exe") {
+        extract_innosetup(
+            archive_path,
+            &target_dir,
+            norm_prefix.as_deref(),
+            opts.shim_dirs,
+        )
+    } else if lower.ends_with(".zip") || lower.ends_with(".nupkg") {
         extract_zip(archive_path, &target_dir, norm_prefix.as_deref())
     } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         let f = File::open(archive_path).map_err(|e| HayakuError::io_path(archive_path, e))?;
@@ -73,23 +89,166 @@ pub fn extract_archive(
         extract_7z(archive_path, &target_dir, norm_prefix.as_deref())
     } else if lower.ends_with(".msi") {
         extract_msi(archive_path, &target_dir, norm_prefix.as_deref())
+    } else if let Some(out_name) = strip_single_file_comp_ext(logical_filename, &lower) {
+        extract_single_compressed_file(archive_path, &lower, &target_dir, out_name)
     } else {
         // Standalone file / binary (e.g., .exe, .sh, .jar, etc.)
         let out_path = target_dir.join(logical_filename);
         fs::copy(archive_path, &out_path).map_err(|e| HayakuError::io_path(&out_path, e))?;
-        #[cfg(unix)]
-        {
-            if lower.ends_with(".sh") || !logical_filename.contains('.') {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = fs::metadata(&out_path) {
-                    let mut perms = meta.permissions();
-                    perms.set_mode(0o755);
-                    let _ = fs::set_permissions(&out_path, perms);
+        maybe_mark_executable(&out_path, logical_filename);
+        Ok(())
+    }
+}
+
+fn strip_single_file_comp_ext<'a>(logical_filename: &'a str, lower: &str) -> Option<&'a str> {
+    for ext in [".gz", ".xz", ".lzma", ".bz2", ".zst"] {
+        if lower.ends_with(ext) {
+            let trimmed = &logical_filename[..logical_filename.len() - ext.len()];
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn maybe_mark_executable(out_path: &Path, filename: &str) {
+    #[cfg(unix)]
+    {
+        let lower = filename.to_ascii_lowercase();
+        if lower.ends_with(".sh") || !filename.contains('.') {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::metadata(out_path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = fs::set_permissions(out_path, perms);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (out_path, filename);
+    }
+}
+
+fn extract_single_compressed_file(
+    archive_path: &Path,
+    lower: &str,
+    target_dir: &Path,
+    out_name: &str,
+) -> Result<()> {
+    let out_path = target_dir.join(out_name);
+    let f = File::open(archive_path).map_err(|e| HayakuError::io_path(archive_path, e))?;
+    let mut reader = BufReader::with_capacity(128 * 1024, f);
+    let mut out_file = File::create(&out_path).map_err(|e| HayakuError::io_path(&out_path, e))?;
+
+    if lower.ends_with(".gz") {
+        let mut dec = GzDecoder::new(reader);
+        io::copy(&mut dec, &mut out_file).map_err(|e| HayakuError::io_path(&out_path, e))?;
+    } else if lower.ends_with(".xz") {
+        lzma_rs::xz_decompress(&mut reader, &mut out_file).map_err(|e| HayakuError::Extract {
+            archive: archive_path.display().to_string(),
+            message: format!("xz decompression failed: {e}"),
+        })?;
+    } else if lower.ends_with(".lzma") {
+        lzma_rs::lzma_decompress(&mut reader, &mut out_file).map_err(|e| HayakuError::Extract {
+            archive: archive_path.display().to_string(),
+            message: format!("lzma decompression failed: {e}"),
+        })?;
+    } else if lower.ends_with(".bz2") {
+        let mut dec = bzip2_rs::DecoderReader::new(reader);
+        io::copy(&mut dec, &mut out_file).map_err(|e| HayakuError::io_path(&out_path, e))?;
+    } else if lower.ends_with(".zst") {
+        let mut dec =
+            ruzstd::decoding::StreamingDecoder::new(reader).map_err(|e| HayakuError::Extract {
+                archive: archive_path.display().to_string(),
+                message: format!("zstd init failed: {e}"),
+            })?;
+        io::copy(&mut dec, &mut out_file).map_err(|e| HayakuError::io_path(&out_path, e))?;
+    }
+
+    maybe_mark_executable(&out_path, out_name);
+    Ok(())
+}
+
+/// Unpack an InnoSetup installer using external `innounp` / `innounp-unicode`,
+/// matching Scoop's `Expand-InnoArchive` (`innounp -x -d<dest> -c<dir> -y <archive>`).
+fn extract_innosetup(
+    archive_path: &Path,
+    dest_dir: &Path,
+    extract_prefix: Option<&str>,
+    shim_dirs: &[PathBuf],
+) -> Result<()> {
+    let Some(innounp) = find_innounp(shim_dirs) else {
+        return Err(HayakuError::Extract {
+            archive: archive_path.display().to_string(),
+            message: "InnoSetup extraction requires 'innounp' (install via: hk install innounp)"
+                .into(),
+        });
+    };
+
+    let inno_dir = match extract_prefix {
+        Some(p) if p.starts_with('{') => p.replace('/', "\\"),
+        Some(p) => format!("{{app}}\\{}", p.replace('/', "\\")),
+        None => "{app}".to_string(),
+    };
+
+    let output = std::process::Command::new(&innounp)
+        .arg("-x")
+        .arg(format!("-d{}", dest_dir.display()))
+        .arg(format!("-c{inno_dir}"))
+        .arg("-y")
+        .arg(archive_path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| HayakuError::ExternalTool {
+            tool: innounp.display().to_string(),
+            message: format!("failed to launch innounp: {e}"),
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(HayakuError::ExternalTool {
+            tool: innounp.display().to_string(),
+            message: if detail.is_empty() {
+                format!("exited with {}", output.status)
+            } else {
+                format!("exited with {}: {detail}", output.status)
+            },
+        });
+    }
+    Ok(())
+}
+
+fn find_innounp(shim_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) {
+        &["innounp.exe", "innounp-unicode.exe"]
+    } else {
+        &["innounp", "innounp-unicode"]
+    };
+
+    for dir in shim_dirs {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
                 }
             }
         }
-        Ok(())
     }
+    None
 }
 
 fn normalize_extract_prefix(extract_dir: Option<&str>) -> Option<String> {

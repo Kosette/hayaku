@@ -334,6 +334,13 @@ pub struct ArchMap {
     pub arm64: Option<ArchSpec>,
 }
 
+/// Scoop `psmodule` specification (`{ "name": "module-name" }`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PsModuleSpec {
+    #[serde(default)]
+    pub name: String,
+}
+
 /// Full Scoop Manifest schema.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Manifest {
@@ -349,9 +356,13 @@ pub struct Manifest {
     #[serde(default)]
     pub depends: Option<StringOrVec>,
     #[serde(default)]
+    pub suggest: Option<BTreeMap<String, StringOrVec>>,
+    #[serde(default)]
     pub url: Option<StringOrVec>,
     #[serde(default)]
     pub hash: Option<StringOrVec>,
+    #[serde(default)]
+    pub cookie: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub extract_dir: Option<StringOrVec>,
     #[serde(default)]
@@ -366,6 +377,8 @@ pub struct Manifest {
     pub env_set: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub persist: Option<PersistList>,
+    #[serde(default)]
+    pub psmodule: Option<PsModuleSpec>,
     #[serde(default)]
     pub pre_install: Option<StringOrVec>,
     #[serde(default)]
@@ -395,6 +408,8 @@ pub struct DownloadItem {
     pub filename: String,
     /// Optional expected hash (`sha256:...`, `sha512:...`, `sha1:...`, `md5:...`, or bare sha256)
     pub hash: Option<String>,
+    /// Optional HTTP Cookie header (`k1=v1; k2=v2`) from manifest `cookie`
+    pub cookie: Option<String>,
     pub extract_dir: Option<String>,
     pub extract_to: Option<String>,
 }
@@ -409,18 +424,21 @@ pub struct ResolvedManifest {
     pub license: Option<License>,
     pub notes: Vec<String>,
     pub depends: Vec<String>,
+    pub suggest: BTreeMap<String, Vec<String>>,
     pub downloads: Vec<DownloadItem>,
     pub bins: Vec<BinSpec>,
     pub shortcuts: Vec<ShortcutSpec>,
     pub env_add_path: Vec<String>,
     pub env_set: BTreeMap<String, String>,
     pub persist: Vec<PersistSpec>,
+    pub psmodule: Option<PsModuleSpec>,
     pub pre_install: Vec<String>,
     pub post_install: Vec<String>,
     pub pre_uninstall: Vec<String>,
     pub post_uninstall: Vec<String>,
     pub installer: Option<InstallerSpec>,
     pub uninstaller: Option<InstallerSpec>,
+    pub innosetup: bool,
 }
 
 impl Manifest {
@@ -461,6 +479,15 @@ impl Manifest {
             .and_then(|a| a.extract_to.as_ref())
             .or(self.extract_to.as_ref());
 
+        let cookie_header = self.cookie.as_ref().and_then(|map| {
+            let pairs: Vec<String> = map
+                .iter()
+                .filter(|(k, _)| !k.trim().is_empty())
+                .map(|(k, v)| format!("{}={}", k.trim(), v.trim()))
+                .collect();
+            (!pairs.is_empty()).then(|| pairs.join("; "))
+        });
+
         let downloads = urls
             .into_iter()
             .enumerate()
@@ -478,6 +505,7 @@ impl Manifest {
                     fetch_url,
                     filename,
                     hash,
+                    cookie: cookie_header.clone(),
                     extract_dir,
                     extract_to,
                 }
@@ -513,6 +541,31 @@ impl Manifest {
             .persist
             .as_ref()
             .map(PersistList::to_specs)
+            .unwrap_or_default();
+
+        let psmodule = self
+            .psmodule
+            .as_ref()
+            .filter(|m| !m.name.trim().is_empty())
+            .cloned();
+
+        let suggest: BTreeMap<String, Vec<String>> = self
+            .suggest
+            .as_ref()
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| {
+                        let vals: Vec<String> = v
+                            .as_vec()
+                            .into_iter()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        (k.clone(), vals)
+                    })
+                    .filter(|(_, vals)| !vals.is_empty())
+                    .collect()
+            })
             .unwrap_or_default();
 
         let pre_install = merge_hook_scripts(
@@ -556,18 +609,21 @@ impl Manifest {
                 .as_ref()
                 .map(StringOrVec::as_vec)
                 .unwrap_or_default(),
+            suggest,
             downloads,
             bins,
             shortcuts,
             env_add_path,
             env_set,
             persist,
+            psmodule,
             pre_install,
             post_install,
             pre_uninstall,
             post_uninstall,
             installer,
             uninstaller,
+            innosetup: self.innosetup.unwrap_or(false),
         }
     }
 
@@ -647,8 +703,8 @@ pub fn parse_scoop_url(raw: &str) -> (String, String) {
 /// Longest known Scoop template variable name (`original_dir`, 12 bytes).
 const MAX_SCOOP_VAR_NAME_LEN: usize = 12;
 
-/// Context for expanding Scoop manifest template variables (e.g. `$dir`, `$persist_dir`, `$version`)
-/// in `notes`, `env_set`, and `shortcuts` arguments.
+/// Context for expanding Scoop manifest template variables (e.g. `$dir`, `$persist_dir`, `$version`, `$fname`)
+/// in `notes`, `env_set`, `bin.args`, `shortcuts`, and `installer`/`uninstaller` arguments.
 #[derive(Debug, Clone)]
 pub struct ScoopVarContext {
     pub app: String,
@@ -660,6 +716,8 @@ pub struct ScoopVarContext {
     pub global_dir: std::path::PathBuf,
     pub buckets_dir: std::path::PathBuf,
     pub cache_dir: std::path::PathBuf,
+    pub fname: Option<String>,
+    pub architecture: Option<String>,
 }
 
 impl ScoopVarContext {
@@ -679,11 +737,23 @@ impl ScoopVarContext {
             global_dir: paths.global_root.clone(),
             buckets_dir: paths.buckets_dir(),
             cache_dir: paths.cache.clone(),
+            fname: None,
+            architecture: None,
         }
     }
 
     pub fn with_dir(mut self, dir: std::path::PathBuf) -> Self {
         self.dir = dir;
+        self
+    }
+
+    pub fn with_fname(mut self, fname: Option<String>) -> Self {
+        self.fname = fname;
+        self
+    }
+
+    pub fn with_arch(mut self, arch: impl Into<String>) -> Self {
+        self.architecture = Some(arch.into());
         self
     }
 
@@ -788,6 +858,10 @@ impl ScoopVarContext {
             Some(self.buckets_dir.to_string_lossy())
         } else if name.eq_ignore_ascii_case("cachedir") {
             Some(self.cache_dir.to_string_lossy())
+        } else if name.eq_ignore_ascii_case("fname") {
+            self.fname.as_deref().map(Cow::Borrowed)
+        } else if name.eq_ignore_ascii_case("architecture") {
+            self.architecture.as_deref().map(Cow::Borrowed)
         } else {
             None
         }
@@ -810,6 +884,8 @@ mod tests {
             global_dir: PathBuf::from(r"C:\ProgramData\scoop"),
             buckets_dir: PathBuf::from(r"C:\Scoop\buckets"),
             cache_dir: PathBuf::from(r"C:\Scoop\cache"),
+            fname: Some("setup.exe".into()),
+            architecture: Some("64bit".into()),
         }
     }
 
@@ -951,5 +1027,40 @@ mod tests {
         // Top-level and arch-specific lifecycle scripts execute in order
         assert_eq!(res.pre_install, vec!["echo top-pre", "echo arch-pre"]);
         assert_eq!(res.post_install, vec!["echo top-post", "echo arch-post"]);
+    }
+
+    #[test]
+    fn test_suggest_psmodule_cookie_innosetup_and_fname_var() {
+        let m = Manifest::parse_str(
+            r#"{
+              "version": "3.0.0",
+              "url": "https://example.com/setup.exe",
+              "innosetup": true,
+              "cookie": { "oraclelicense": "accept", "region": "us" },
+              "psmodule": { "name": "posh-git" },
+              "suggest": {
+                "JDK": ["extras/oraclejdk", "openjdk"],
+                "Runtime": "vcredist"
+              }
+            }"#,
+            "batch2",
+        )
+        .unwrap();
+        let res = m.resolve_for_arch("64bit");
+
+        assert!(res.innosetup);
+        assert_eq!(res.psmodule.as_ref().unwrap().name, "posh-git");
+        assert_eq!(
+            res.downloads[0].cookie.as_deref(),
+            Some("oraclelicense=accept; region=us")
+        );
+        assert_eq!(res.suggest["JDK"], vec!["extras/oraclejdk", "openjdk"]);
+        assert_eq!(res.suggest["Runtime"], vec!["vcredist"]);
+
+        let ctx = sample_ctx();
+        assert_eq!(
+            ctx.expand_str("/S /FILE=$fname /ARCH=$architecture"),
+            "/S /FILE=setup.exe /ARCH=64bit"
+        );
     }
 }

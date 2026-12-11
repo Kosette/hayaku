@@ -4,6 +4,7 @@ pub mod extract;
 pub mod fs_ops;
 pub mod lock;
 pub mod persist;
+pub mod psmodule;
 pub mod shim;
 pub mod shortcut;
 pub mod state;

@@ -1,7 +1,7 @@
 use futures_util::StreamExt;
 use indicatif::{MultiProgress, ProgressBar};
 use md5::Md5;
-use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, RANGE};
+use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, COOKIE, RANGE};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use std::fs::{File, OpenOptions};
@@ -214,7 +214,7 @@ pub async fn download_item(
 
     // Probe server for multi-connection ranged download support when chunks > 1
     let range_info = if ctx.opts.chunks > 1 {
-        probe_range_support(ctx.client, &item.fetch_url).await
+        probe_range_support(ctx.client, &item.fetch_url, item.cookie.as_deref()).await
     } else {
         None
     };
@@ -245,8 +245,16 @@ pub async fn download_item(
     }
 }
 
-async fn probe_range_support(client: &reqwest::Client, url: &str) -> Option<u64> {
-    let resp = client.head(url).send().await.ok()?;
+async fn probe_range_support(
+    client: &reqwest::Client,
+    url: &str,
+    cookie: Option<&str>,
+) -> Option<u64> {
+    let mut req = client.head(url);
+    if let Some(c) = cookie {
+        req = req.header(COOKIE, c);
+    }
+    let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -274,15 +282,14 @@ async fn download_single_pass_streaming(
     dest: &Path,
 ) -> Result<()> {
     let url = &item.fetch_url;
-    let resp = ctx
-        .client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| HayakuError::Download {
-            url: url.to_string(),
-            message: e.to_string(),
-        })?;
+    let mut req = ctx.client.get(url);
+    if let Some(ref c) = item.cookie {
+        req = req.header(COOKIE, c);
+    }
+    let resp = req.send().await.map_err(|e| HayakuError::Download {
+        url: url.to_string(),
+        message: e.to_string(),
+    })?;
 
     if !resp.status().is_success() {
         return Err(HayakuError::Download {
@@ -400,15 +407,20 @@ async fn download_parallel_ranged(
         }
         let end = ((i + 1) * chunk_size - 1).min(total_len - 1);
 
-        let client_c = ctx.client.clone();
-        let url_c = url.to_string();
-        let file_c = Arc::clone(&shared_file);
-        let pb_c = pb.clone();
-        let cancel_c = ctx.cancel.clone();
+        let task = RangeSliceTask {
+            client: ctx.client.clone(),
+            url: url.to_string(),
+            cookie: item.cookie.clone(),
+            file: Arc::clone(&shared_file),
+            start,
+            end,
+            pb: pb.clone(),
+            cancel: ctx.cancel.clone(),
+        };
 
-        handles.push(tokio::spawn(async move {
-            download_range_slice(&client_c, &url_c, file_c, start, end, pb_c, cancel_c).await
-        }));
+        handles.push(tokio::spawn(
+            async move { download_range_slice(task).await },
+        ));
     }
 
     for h in handles {
@@ -444,51 +456,53 @@ async fn download_parallel_ranged(
     Ok(())
 }
 
-async fn download_range_slice(
-    client: &reqwest::Client,
-    url: &str,
+struct RangeSliceTask {
+    client: reqwest::Client,
+    url: String,
+    cookie: Option<String>,
     file: Arc<File>,
     start: u64,
     end: u64,
     pb: ProgressBar,
     cancel: CancellationToken,
-) -> Result<()> {
-    let range_hdr = format!("bytes={start}-{end}");
-    let resp = client
-        .get(url)
-        .header(RANGE, range_hdr)
-        .send()
-        .await
-        .map_err(|e| HayakuError::Download {
-            url: url.to_string(),
-            message: e.to_string(),
-        })?;
+}
+
+async fn download_range_slice(task: RangeSliceTask) -> Result<()> {
+    let range_hdr = format!("bytes={}-{}", task.start, task.end);
+    let mut req = task.client.get(&task.url).header(RANGE, range_hdr);
+    if let Some(ref c) = task.cookie {
+        req = req.header(COOKIE, c);
+    }
+    let resp = req.send().await.map_err(|e| HayakuError::Download {
+        url: task.url.clone(),
+        message: e.to_string(),
+    })?;
 
     if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT && !resp.status().is_success() {
         return Err(HayakuError::Download {
-            url: url.to_string(),
+            url: task.url,
             message: format!("HTTP {} on range request", resp.status()),
         });
     }
 
-    let mut offset = start;
+    let mut offset = task.start;
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = tokio::select! {
-        _ = cancel.cancelled() => return Err(HayakuError::Cancelled),
+        _ = task.cancel.cancelled() => return Err(HayakuError::Cancelled),
         item = stream.next() => item,
     } {
         let bytes = chunk_res.map_err(|e| HayakuError::Download {
-            url: url.to_string(),
+            url: task.url.clone(),
             message: e.to_string(),
         })?;
         let len = bytes.len() as u64;
-        let file_clone = Arc::clone(&file);
+        let file_clone = Arc::clone(&task.file);
         let write_offset = offset;
         tokio::task::spawn_blocking(move || write_all_at(&file_clone, &bytes, write_offset))
             .await
             .map_err(|e| HayakuError::Other(e.to_string()))??;
         offset += len;
-        pb.inc(len);
+        task.pb.inc(len);
     }
 
     Ok(())

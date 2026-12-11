@@ -3,6 +3,7 @@ use crate::config::ScoopPaths;
 use crate::core::fs_ops::{atomic_remove_dir_parallel, resolve_env_path};
 use crate::core::lock::AppLock;
 use crate::core::persist::unlink_persist_entries;
+use crate::core::psmodule::remove_psmodule;
 use crate::core::shim::remove_app_shims;
 use crate::core::shortcut::remove_app_shortcuts;
 use crate::core::state::{
@@ -10,8 +11,8 @@ use crate::core::state::{
     read_installed_app, resolve_manifest_json,
 };
 use crate::error::{HayakuError, Result};
-use crate::manifest::Manifest;
 use crate::manifest::spec::AppSpec;
+use crate::manifest::{Manifest, ScoopVarContext};
 use crate::platform::{self, EnvBatch, ScriptContext};
 use crate::ui;
 
@@ -79,7 +80,7 @@ pub async fn run(paths: &ScoopPaths, args: UninstallArgs) -> Result<()> {
             cmd: "uninstall".to_string(),
             global: is_global,
             dir: uninstall_dir.clone(),
-            original_dir: uninstall_dir,
+            original_dir: uninstall_dir.clone(),
             persist_dir: persist_app_dir.clone(),
             scoop_dir: paths.root.clone(),
             global_dir: paths.global_root.clone(),
@@ -87,6 +88,7 @@ pub async fn run(paths: &ScoopPaths, args: UninstallArgs) -> Result<()> {
             cache_dir: paths.cache.clone(),
             cfg_path: paths.config_path.clone(),
             manifest_path: manifest_path.is_file().then_some(manifest_path),
+            fname: None,
         };
 
         if let Some(ref res) = resolved {
@@ -95,9 +97,30 @@ pub async fn run(paths: &ScoopPaths, args: UninstallArgs) -> Result<()> {
                     .await?;
             }
 
-            // Remove shims & shortcuts
+            if !args.no_scripts
+                && let Some(ref uninst) = res.uninstaller
+            {
+                let var_ctx =
+                    ScoopVarContext::from_paths(paths, &inst.name, &inst.version, is_global)
+                        .with_dir(uninstall_dir.clone())
+                        .with_arch(&inst.architecture);
+                crate::commands::install::run_installer_spec(
+                    "uninstaller",
+                    uninst,
+                    &uninstall_dir,
+                    &var_ctx,
+                    &script_ctx,
+                    false,
+                )
+                .await?;
+            }
+
+            // Remove shims, shortcuts & psmodule link
             remove_app_shims(paths, &res.bins, is_global)?;
             remove_app_shortcuts(paths, &res.shortcuts, is_global)?;
+            if let Some(ref psm) = res.psmodule {
+                remove_psmodule(paths, psm, is_global)?;
+            }
 
             // Queue batched PATH / env_set removals into the app's actual scope (user vs global)
             let env_batch = if is_global {

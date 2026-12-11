@@ -1,8 +1,8 @@
 use futures_util::future::try_join_all;
 use indicatif::MultiProgress;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Semaphore, watch};
 use tokio_util::sync::CancellationToken;
@@ -11,20 +11,22 @@ use crate::cli::InstallArgs;
 use crate::config::ScoopPaths;
 use crate::core::dag::{InstallPlan, PlannedApp, build_install_plan};
 use crate::core::download::{DownloadContext, DownloadOptions, build_http_client, download_item};
-use crate::core::extract::extract_archive;
+use crate::core::extract::{ExtractOptions, extract_archive};
 use crate::core::fs_ops::{
-    atomic_remove_dir_parallel, resolve_env_path, swap_current_link, unique_temp_suffix,
+    atomic_remove_dir_parallel, normalize_rel_path, resolve_env_path, safe_join_rel,
+    swap_current_link, unique_temp_suffix,
 };
 use crate::core::lock::AppLock;
 use crate::core::persist::{link_persist_entries, unlink_persist_entries};
+use crate::core::psmodule::{install_psmodule, remove_psmodule};
 use crate::core::shim::{create_app_shims, remove_app_shims};
 use crate::core::shortcut::{create_app_shortcuts, remove_app_shortcuts};
 use crate::core::state::{
-    InstallInfo, read_installed_app, resolve_manifest_json, write_install_info,
+    InstallInfo, list_installed_apps, read_installed_app, resolve_manifest_json, write_install_info,
 };
 use crate::error::{HayakuError, Result};
 use crate::manifest::spec::AppSpec;
-use crate::manifest::{Manifest, ScoopVarContext};
+use crate::manifest::{InstallerSpec, Manifest, ScoopVarContext};
 use crate::platform::{self, EnvBatch, ScriptContext};
 use crate::ui;
 
@@ -44,8 +46,15 @@ pub struct PipelineOptions {
 struct PendingEnvChanges {
     add_paths: Vec<PathBuf>,
     remove_paths: Vec<PathBuf>,
+    add_psmodule_paths: Vec<PathBuf>,
     set_vars: Vec<(String, String)>,
     remove_vars: Vec<String>,
+}
+
+struct NodeOutput {
+    app_name: String,
+    notes: Vec<String>,
+    suggest: BTreeMap<String, Vec<String>>,
 }
 
 pub async fn run(paths: &ScoopPaths, args: InstallArgs, cancel: CancellationToken) -> Result<()> {
@@ -140,12 +149,16 @@ pub async fn execute_plan(
 
     let mut first_err: Option<HayakuError> = None;
     let mut notes_to_print: Vec<(String, Vec<String>)> = Vec::new();
+    let mut suggests_to_check: Vec<(String, BTreeMap<String, Vec<String>>)> = Vec::new();
 
     for h in handles {
         match h.await {
-            Ok(Ok(Some((app_name, notes)))) => {
-                if !notes.is_empty() {
-                    notes_to_print.push((app_name, notes));
+            Ok(Ok(Some(out))) => {
+                if !out.notes.is_empty() {
+                    notes_to_print.push((out.app_name.clone(), out.notes));
+                }
+                if !out.suggest.is_empty() {
+                    suggests_to_check.push((out.app_name, out.suggest));
                 }
             }
             Ok(Ok(None)) => {}
@@ -162,7 +175,7 @@ pub async fn execute_plan(
         }
     }
 
-    // Commit all PATH / environment variable changes in a SINGLE batched registry/state write
+    // Commit all PATH / PSModulePath / environment variable changes in a SINGLE batched write
     {
         let pending = env_changes.lock().unwrap();
         let mut batch = EnvBatch::new(paths.base_dir(opts.global), opts.global);
@@ -171,6 +184,9 @@ pub async fn execute_plan(
         }
         for add in &pending.add_paths {
             batch.add_path(add);
+        }
+        for mdir in &pending.add_psmodule_paths {
+            batch.add_psmodule_path(mdir);
         }
         for k in &pending.remove_vars {
             batch.remove_var(k);
@@ -190,6 +206,42 @@ pub async fn execute_plan(
             );
             for line in notes {
                 println!("  {line}");
+            }
+        }
+
+        if !suggests_to_check.is_empty() {
+            let paths_c = paths.clone();
+            let installed_names: HashSet<String> = tokio::task::spawn_blocking(move || {
+                list_installed_apps(&paths_c)
+                    .into_iter()
+                    .map(|a| a.name.to_ascii_lowercase())
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
+
+            for (app_name, suggest_map) in suggests_to_check {
+                for (feature, candidates) in suggest_map {
+                    let fulfilled = candidates.iter().any(|c| {
+                        AppSpec::parse(c)
+                            .map(|s| installed_names.contains(&s.name.to_ascii_lowercase()))
+                            .unwrap_or(false)
+                    });
+                    if !fulfilled {
+                        let list = candidates
+                            .iter()
+                            .map(|c| format!("'{}'", ui::style_cyan(c)))
+                            .collect::<Vec<_>>()
+                            .join(" or ");
+                        println!(
+                            "{} '{}' suggests installing {} (for {}).",
+                            ui::style_yellow("INFO "),
+                            app_name,
+                            list,
+                            feature
+                        );
+                    }
+                }
             }
         }
     }
@@ -212,7 +264,7 @@ async fn install_single_node(
     env_changes: Arc<Mutex<PendingEnvChanges>>,
     opts: &PipelineOptions,
     cancel: CancellationToken,
-) -> Result<Option<(String, Vec<String>)>> {
+) -> Result<Option<NodeOutput>> {
     if cancel.is_cancelled() {
         return Err(HayakuError::Cancelled);
     }
@@ -321,6 +373,8 @@ async fn install_single_node(
     let dl_items = node.resolved.downloads.clone();
     let downloaded_clone = downloaded_files.clone();
     let no_cache = opts.no_cache;
+    let innosetup = node.resolved.innosetup;
+    let shim_dirs = vec![paths.shims_dir(false), paths.shims_dir(true)];
 
     let extract_res = tokio::task::spawn_blocking(move || -> Result<()> {
         fs::create_dir_all(&staging_clone).map_err(|e| HayakuError::io_path(&staging_clone, e))?;
@@ -330,8 +384,12 @@ async fn install_single_node(
                 file_path,
                 &item.filename,
                 &staging_clone,
-                item.extract_dir.as_deref(),
-                item.extract_to.as_deref(),
+                ExtractOptions {
+                    extract_dir: item.extract_dir.as_deref(),
+                    extract_to: item.extract_to.as_deref(),
+                    innosetup,
+                    shim_dirs: &shim_dirs,
+                },
             )?;
             if no_cache && !item.fetch_url.starts_with("file://") {
                 let _ = fs::remove_file(file_path);
@@ -351,16 +409,64 @@ async fn install_single_node(
     // STAGE 3: Atomic directory placement, persist linking, current swap, shims & hooks
     sp.set_message("linking & configuring...");
 
-    // If updating from an older version, clean up previous shims, shortcuts & env entries using its original arch
+    // If updating from an older version, run its uninstaller (on update) and clean up old shims/shortcuts/psmodule/env
     let old_manifest = existing.as_ref().and_then(|inst| {
-        Manifest::from_file(&resolve_manifest_json(&inst.current_dir))
+        let mpath = resolve_manifest_json(&inst.current_dir);
+        Manifest::from_file(&mpath)
             .ok()
-            .map(|m| m.resolve_for_arch(&inst.architecture))
+            .map(|m| (inst, mpath, m.resolve_for_arch(&inst.architecture)))
     });
 
-    if let Some(ref old_m) = old_manifest {
+    if let Some((old_inst, ref old_mpath, ref old_m)) = old_manifest {
+        if opts.is_update
+            && !opts.no_scripts
+            && let Some(ref uninst) = old_m.uninstaller
+        {
+            let old_ver_dir = paths.app_version_dir(&node.name, &old_inst.version, opts.global);
+            let old_dir = if old_ver_dir.is_dir() {
+                old_ver_dir
+            } else {
+                old_inst.current_dir.clone()
+            };
+            let old_persist = paths.app_persist_dir(&node.name, opts.global);
+            let old_script_ctx = ScriptContext {
+                app: node.name.clone(),
+                version: old_inst.version.clone(),
+                bucket: old_inst.bucket.clone(),
+                architecture: old_inst.architecture.clone(),
+                cmd: "update".to_string(),
+                global: opts.global,
+                dir: old_dir.clone(),
+                original_dir: old_dir.clone(),
+                persist_dir: old_persist,
+                scoop_dir: paths.root.clone(),
+                global_dir: paths.global_root.clone(),
+                buckets_dir: paths.buckets_dir(),
+                cache_dir: paths.cache.clone(),
+                cfg_path: paths.config_path.clone(),
+                manifest_path: old_mpath.is_file().then(|| old_mpath.clone()),
+                fname: None,
+            };
+            let old_var_ctx =
+                ScoopVarContext::from_paths(paths, &node.name, &old_inst.version, opts.global)
+                    .with_dir(old_dir.clone())
+                    .with_arch(&old_inst.architecture);
+            run_installer_spec(
+                "uninstaller",
+                uninst,
+                &old_dir,
+                &old_var_ctx,
+                &old_script_ctx,
+                false,
+            )
+            .await?;
+        }
+
         let _ = remove_app_shims(paths, &old_m.bins, opts.global);
         let _ = remove_app_shortcuts(paths, &old_m.shortcuts, opts.global);
+        if let Some(ref psm) = old_m.psmodule {
+            let _ = remove_psmodule(paths, psm, opts.global);
+        }
         let mut pending = env_changes.lock().unwrap();
         let current_dir = paths.app_current_dir(&node.name, opts.global);
         for rel in &old_m.env_add_path {
@@ -396,6 +502,7 @@ async fn install_single_node(
 
     let persist_app_dir = paths.app_persist_dir(&node.name, opts.global);
     let current_dir = paths.app_current_dir(&node.name, opts.global);
+    let last_fname = node.resolved.downloads.last().map(|d| d.filename.clone());
 
     let script_ctx = ScriptContext {
         app: node.name.clone(),
@@ -417,11 +524,31 @@ async fn install_single_node(
         cache_dir: paths.cache.clone(),
         cfg_path: paths.config_path.clone(),
         manifest_path: Some(node.manifest_path.clone()),
+        fname: last_fname.clone(),
     };
 
     if !opts.no_scripts && !node.resolved.pre_install.is_empty() {
         platform::run_lifecycle_scripts("pre_install", &node.resolved.pre_install, &script_ctx)
             .await?;
+    }
+
+    if !opts.no_scripts
+        && let Some(ref inst_spec) = node.resolved.installer
+    {
+        let inst_var_ctx =
+            ScoopVarContext::from_paths(paths, &node.name, &node.resolved.version, opts.global)
+                .with_dir(version_dir.clone())
+                .with_fname(last_fname)
+                .with_arch(&node.resolved.architecture);
+        run_installer_spec(
+            "installer",
+            inst_spec,
+            &version_dir,
+            &inst_var_ctx,
+            &script_ctx,
+            true,
+        )
+        .await?;
     }
 
     // Write manifest.json and install.json into the new version directory
@@ -447,7 +574,7 @@ async fn install_single_node(
     // Atomically switch `current` junction/symlink
     swap_current_link(&app_dir, &version_dir)?;
 
-    // Create shims and shortcuts pointing through `current/`
+    // Create shims, shortcuts, and optional PowerShell module link pointing through `current/`
     create_app_shims(
         paths,
         &node.name,
@@ -462,18 +589,28 @@ async fn install_single_node(
         &node.resolved.shortcuts,
         opts.global,
     )?;
+    let psmodule_dir = match node.resolved.psmodule {
+        Some(ref psm) => Some(install_psmodule(paths, &node.name, psm, opts.global)?),
+        None => None,
+    };
 
     let var_ctx =
         ScoopVarContext::from_paths(paths, &node.name, &node.resolved.version, opts.global);
     let expanded_notes = var_ctx.expand_lines(&node.resolved.notes);
 
-    // Queue batched PATH / env_set updates
-    if !node.resolved.env_add_path.is_empty() || !node.resolved.env_set.is_empty() {
+    // Queue batched PATH / PSModulePath / env_set updates
+    if !node.resolved.env_add_path.is_empty()
+        || !node.resolved.env_set.is_empty()
+        || psmodule_dir.is_some()
+    {
         let mut pending = env_changes.lock().unwrap();
         for rel in &node.resolved.env_add_path {
             if let Some(p) = resolve_env_path(&current_dir, rel) {
                 pending.add_paths.push(p);
             }
+        }
+        if let Some(mdir) = psmodule_dir {
+            pending.add_psmodule_paths.push(mdir);
         }
         for (k, v) in &node.resolved.env_set {
             pending.set_vars.push((k.clone(), var_ctx.expand_str(v)));
@@ -502,5 +639,68 @@ async fn install_single_node(
         mp.println(ui::style_green(&msg)).ok();
     }
 
-    Ok(Some((node.name, expanded_notes)))
+    Ok(Some(NodeOutput {
+        app_name: node.name,
+        notes: expanded_notes,
+        suggest: node.resolved.suggest,
+    }))
+}
+
+/// Execute a Scoop `installer` or `uninstaller` directive (`script` takes precedence over `file`).
+/// When `is_installer` is true, `file` defaults to `script_ctx.fname` and is deleted afterward
+/// unless `spec.keep == Some(true)`.
+pub(crate) async fn run_installer_spec(
+    phase: &str,
+    spec: &InstallerSpec,
+    work_dir: &Path,
+    var_ctx: &ScoopVarContext,
+    script_ctx: &ScriptContext,
+    is_installer: bool,
+) -> Result<()> {
+    if let Some(ref script) = spec.script {
+        let lines = script.as_vec();
+        if !lines.is_empty() {
+            return platform::run_lifecycle_scripts(phase, &lines, script_ctx).await;
+        }
+    }
+
+    let file_rel = spec
+        .file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(if is_installer {
+            script_ctx.fname.as_deref()
+        } else {
+            None
+        });
+
+    let Some(file_rel) = file_rel else {
+        return Ok(());
+    };
+
+    let expanded_file = var_ctx.expand_str(file_rel);
+    let file_path = {
+        let norm = normalize_rel_path(&expanded_file);
+        let p = Path::new(&norm);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            safe_join_rel(work_dir, &expanded_file, phase)?
+        }
+    };
+
+    let expanded_args: Vec<String> = spec
+        .args
+        .as_ref()
+        .map(|a| var_ctx.expand_lines(&a.as_vec()))
+        .unwrap_or_default();
+
+    platform::run_installer_file(phase, &file_path, &expanded_args, work_dir, script_ctx).await?;
+
+    if is_installer && spec.keep != Some(true) && file_path.is_file() {
+        let _ = fs::remove_file(&file_path);
+    }
+
+    Ok(())
 }

@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::io::{self, BufWriter, Write};
 
 use crate::cli::InfoArgs;
@@ -22,6 +23,8 @@ struct InfoReport {
     installed_path: Option<String>,
     binaries: Vec<String>,
     dependencies: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    suggestions: BTreeMap<String, Vec<String>>,
     notes: Vec<String>,
     manifest_path: String,
 }
@@ -60,6 +63,7 @@ pub async fn run(paths: &ScoopPaths, args: InfoArgs) -> Result<()> {
             .map(|i| i.current_dir.display().to_string()),
         binaries: resolved.bins.iter().map(|b| b.alias.clone()).collect(),
         dependencies: resolved.depends.clone(),
+        suggestions: resolved.suggest.clone(),
         notes: expanded_notes,
         manifest_path: loc.path.display().to_string(),
     };
@@ -110,6 +114,14 @@ pub async fn run(paths: &ScoopPaths, args: InfoArgs) -> Result<()> {
     }
     if !report.dependencies.is_empty() {
         row("Dependencies", &report.dependencies.join(", "))?;
+    }
+    if !report.suggestions.is_empty() {
+        let summary: Vec<String> = report
+            .suggestions
+            .iter()
+            .map(|(feat, cands)| format!("{feat}: {}", cands.join(" | ")))
+            .collect();
+        row("Suggestions", &summary.join("; "))?;
     }
     if args.verbose {
         row("Manifest", &report.manifest_path)?;

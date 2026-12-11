@@ -130,6 +130,7 @@ pub struct MockHttpServer {
     pub addr: SocketAddr,
     pub get_count: Arc<AtomicUsize>,
     pub range_count: Arc<AtomicUsize>,
+    pub last_cookies: Arc<Mutex<Vec<String>>>,
     _handle: tokio::task::JoinHandle<()>,
 }
 
@@ -140,16 +141,19 @@ impl MockHttpServer {
         let files = Arc::new(Mutex::new(files));
         let get_count = Arc::new(AtomicUsize::new(0));
         let range_count = Arc::new(AtomicUsize::new(0));
+        let last_cookies = Arc::new(Mutex::new(Vec::new()));
 
         let files_c = Arc::clone(&files);
         let get_c = Arc::clone(&get_count);
         let range_c = Arc::clone(&range_count);
+        let cookies_c = Arc::clone(&last_cookies);
 
         let handle = tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
                 let files_cc = Arc::clone(&files_c);
                 let get_cc = Arc::clone(&get_c);
                 let range_cc = Arc::clone(&range_c);
+                let cookies_cc = Arc::clone(&cookies_c);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let Ok(n) = sock.read(&mut buf).await else {
@@ -172,10 +176,12 @@ impl MockHttpServer {
 
                     let mut range_hdr: Option<String> = None;
                     for line in lines {
-                        if let Some((k, v)) = line.split_once(':')
-                            && k.eq_ignore_ascii_case("Range")
-                        {
-                            range_hdr = Some(v.trim().to_string());
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("Range") {
+                                range_hdr = Some(v.trim().to_string());
+                            } else if k.eq_ignore_ascii_case("Cookie") {
+                                cookies_cc.lock().unwrap().push(v.trim().to_string());
+                            }
                         }
                     }
 
@@ -235,6 +241,7 @@ impl MockHttpServer {
             addr,
             get_count,
             range_count,
+            last_cookies,
             _handle: handle,
         }
     }
@@ -273,6 +280,15 @@ pub fn build_tar_gz(entries: &[(&str, &[u8], u32)]) -> (Vec<u8>, String) {
         builder.append_data(&mut header, *name, *content).unwrap();
     }
     let enc = builder.into_inner().unwrap();
+    let bytes = enc.finish().unwrap();
+    let hash = sha256_hex(&bytes);
+    (bytes, hash)
+}
+
+/// Build an in-memory single-file `.gz` stream.
+pub fn build_gz(content: &[u8]) -> (Vec<u8>, String) {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(content).unwrap();
     let bytes = enc.finish().unwrap();
     let hash = sha256_hex(&bytes);
     (bytes, hash)

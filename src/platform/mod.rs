@@ -30,6 +30,7 @@ pub struct ScriptContext {
     pub cache_dir: PathBuf,
     pub cfg_path: PathBuf,
     pub manifest_path: Option<PathBuf>,
+    pub fname: Option<String>,
 }
 
 /// Detect the default Scoop architecture string for the current host.
@@ -105,6 +106,10 @@ impl EnvBatch {
         self.inner.remove_path(path);
     }
 
+    pub fn add_psmodule_path(&mut self, path: &Path) {
+        self.inner.add_psmodule_path(path);
+    }
+
     pub fn set_var(&mut self, key: &str, value: &str) {
         self.inner.set_var(key, value);
     }
@@ -118,7 +123,7 @@ impl EnvBatch {
     }
 }
 
-/// Run manifest PowerShell lifecycle scripts (`pre_install`, `post_install`, etc.).
+/// Run manifest PowerShell lifecycle scripts (`pre_install`, `post_install`, `installer`, etc.).
 pub async fn run_lifecycle_scripts(
     phase: &str,
     scripts: &[String],
@@ -128,6 +133,17 @@ pub async fn run_lifecycle_scripts(
         return Ok(());
     }
     imp::run_lifecycle_scripts(phase, scripts, ctx).await
+}
+
+/// Execute a manifest `installer.file` or `uninstaller.file` executable/script.
+pub async fn run_installer_file(
+    phase: &str,
+    file_path: &Path,
+    args: &[String],
+    work_dir: &Path,
+    ctx: &ScriptContext,
+) -> Result<()> {
+    imp::run_installer_file(phase, file_path, args, work_dir, ctx).await
 }
 
 /// Create a Start Menu shortcut (`.lnk` on Windows, metadata stub on Unix simulation).

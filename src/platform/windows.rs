@@ -205,6 +205,7 @@ pub struct EnvBatchImpl {
     global: bool,
     add_paths: Vec<String>,
     remove_paths: Vec<String>,
+    add_psmodule_paths: Vec<String>,
     set_vars: BTreeMap<String, String>,
     remove_vars: Vec<String>,
 }
@@ -215,6 +216,7 @@ impl EnvBatchImpl {
             global,
             add_paths: Vec::new(),
             remove_paths: Vec::new(),
+            add_psmodule_paths: Vec::new(),
             set_vars: BTreeMap::new(),
             remove_vars: Vec::new(),
         }
@@ -228,6 +230,11 @@ impl EnvBatchImpl {
         self.remove_paths.push(path.to_string_lossy().into_owned());
     }
 
+    pub fn add_psmodule_path(&mut self, path: &Path) {
+        self.add_psmodule_paths
+            .push(path.to_string_lossy().into_owned());
+    }
+
     pub fn set_var(&mut self, key: &str, value: &str) {
         self.set_vars.insert(key.to_string(), value.to_string());
     }
@@ -239,6 +246,7 @@ impl EnvBatchImpl {
     pub fn commit(self) -> Result<()> {
         if self.add_paths.is_empty()
             && self.remove_paths.is_empty()
+            && self.add_psmodule_paths.is_empty()
             && self.set_vars.is_empty()
             && self.remove_vars.is_empty()
         {
@@ -267,13 +275,14 @@ impl EnvBatchImpl {
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| s.to_string())
                 .collect();
+            let mut path_changed = false;
 
             for rm in &self.remove_paths {
                 let norm = normalize_win_path(rm);
                 let before = entries.len();
                 entries.retain(|e| normalize_win_path(e) != norm);
                 if entries.len() != before {
-                    changed = true;
+                    path_changed = true;
                 }
             }
 
@@ -281,15 +290,42 @@ impl EnvBatchImpl {
                 let norm = normalize_win_path(add);
                 if !entries.iter().any(|e| normalize_win_path(e) == norm) {
                     entries.push(add.clone());
-                    changed = true;
+                    path_changed = true;
                 }
             }
 
-            if changed {
+            if path_changed {
                 let joined = entries.join(";");
                 env_key
                     .set_value("Path", &joined)
                     .map_err(|e| HayakuError::Platform(format!("failed to write Path: {e}")))?;
+                changed = true;
+            }
+        }
+
+        if !self.add_psmodule_paths.is_empty() {
+            let current: String = env_key.get_value("PSModulePath").unwrap_or_default();
+            let mut entries: Vec<String> = current
+                .split(';')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .collect();
+            let mut psmod_changed = false;
+
+            for add in &self.add_psmodule_paths {
+                let norm = normalize_win_path(add);
+                if !entries.iter().any(|e| normalize_win_path(e) == norm) {
+                    entries.push(add.clone());
+                    psmod_changed = true;
+                }
+            }
+
+            if psmod_changed {
+                let joined = entries.join(";");
+                env_key.set_value("PSModulePath", &joined).map_err(|e| {
+                    HayakuError::Platform(format!("failed to write PSModulePath: {e}"))
+                })?;
+                changed = true;
             }
         }
 
@@ -371,6 +407,7 @@ $version = '{version}'
 $bucket = '{bucket}'
 $architecture = '{arch}'
 $cmd = '{cmd}'
+$fname = '{fname}'
 $global = ${global}
 $dir = '{dir}'
 $original_dir = '{orig_dir}'
@@ -407,6 +444,7 @@ function is_admin() {{
         bucket = ps_escape(ctx.bucket.as_deref().unwrap_or("")),
         arch = ps_escape(&ctx.architecture),
         cmd = ps_escape(&ctx.cmd),
+        fname = ps_escape(ctx.fname.as_deref().unwrap_or("")),
         global = if ctx.global { "true" } else { "false" },
         dir = ps_escape(&ctx.dir.to_string_lossy()),
         orig_dir = ps_escape(&ctx.original_dir.to_string_lossy()),
@@ -462,6 +500,60 @@ function is_admin() {{
         return Err(HayakuError::ExternalTool {
             tool: shell.display().to_string(),
             message: format!("{phase} script exited with status {status}"),
+        });
+    }
+    Ok(())
+}
+
+pub async fn run_installer_file(
+    phase: &str,
+    file_path: &Path,
+    args: &[String],
+    work_dir: &Path,
+    _ctx: &ScriptContext,
+) -> Result<()> {
+    let ext = file_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let (mut cmd, tool_label) = if ext == "ps1" {
+        let shell = find_powershell().ok_or_else(|| HayakuError::ExternalTool {
+            tool: "powershell.exe".into(),
+            message: format!("PowerShell not found to run {phase} script {:?}", file_path),
+        })?;
+        let mut c = tokio::process::Command::new(&shell);
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(file_path)
+            .args(args);
+        (c, shell.display().to_string())
+    } else {
+        let mut c = tokio::process::Command::new(file_path);
+        c.args(args);
+        (c, file_path.display().to_string())
+    };
+
+    let cwd = if work_dir.is_dir() {
+        work_dir
+    } else {
+        Path::new(".")
+    };
+
+    let status = cmd
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .await
+        .map_err(|e| HayakuError::ExternalTool {
+            tool: tool_label.clone(),
+            message: format!("failed to launch {phase} file {:?}: {e}", file_path),
+        })?;
+
+    if !status.success() {
+        return Err(HayakuError::ExternalTool {
+            tool: tool_label,
+            message: format!("{phase} file exited with status {status}"),
         });
     }
     Ok(())

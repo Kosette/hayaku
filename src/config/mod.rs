@@ -131,6 +131,10 @@ impl ScoopPaths {
         self.base_dir(global).join("persist")
     }
 
+    pub fn modules_dir(&self, global: bool) -> PathBuf {
+        self.base_dir(global).join("modules")
+    }
+
     pub fn app_dir(&self, app: &str, global: bool) -> PathBuf {
         self.apps_dir(global).join(app)
     }
