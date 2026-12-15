@@ -1315,3 +1315,96 @@ async fn test_multi_hop_redirect_head_405_range_probe_and_user_agent() {
         "expected HAYAKU_USER_AGENT override to be sent"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_hdd_mode_opt_in_and_preallocation() {
+    let env = MockScoopEnv::new();
+
+    // Build a >64 KiB file inside zip so extract pre-allocation path (>=64 KiB) is exercised too
+    let big_payload = vec![b'H'; 96 * 1024];
+    let (zip_bytes, zip_hash) = build_zip(&[("data.bin", &big_payload, 0o644)]);
+
+    let mut files = HashMap::new();
+    files.insert("/hdd-pkg.zip".to_string(), zip_bytes);
+    let server = MockHttpServer::start(files).await;
+
+    env.write_manifest(
+        "main",
+        "hddpkg",
+        &format!(
+            r#"{{"version":"1.0.0","url":"{}","hash":"sha256:{zip_hash}"}}"#,
+            server.url("/hdd-pkg.zip")
+        ),
+    );
+
+    // 1. Default (SSD mode): `hdd_mode=false`, `chunks=4`, uses parallel Range when above threshold
+    let out_ssd = env.run_hk_with_env(
+        &["-v", "install", "hddpkg"],
+        &[("HAYAKU_RANGE_THRESHOLD", "100")],
+    );
+    assert!(
+        out_ssd.status.success(),
+        "SSD install failed: {}",
+        String::from_utf8_lossy(&out_ssd.stderr)
+    );
+    let ssd_stderr = String::from_utf8_lossy(&out_ssd.stderr);
+    assert!(
+        ssd_stderr.contains("dl_concurrency=4 io_concurrency=2 chunks=4 hdd_mode=false"),
+        "unexpected SSD pipeline log: {ssd_stderr}"
+    );
+    assert!(server.range_count.load(Ordering::SeqCst) >= 2);
+    assert_eq!(
+        fs::read(env.root.join("apps/hddpkg/current/data.bin")).unwrap(),
+        big_payload
+    );
+
+    // 2. Opt-in `--hdd` flag: forces `chunks=1` (0 additional range requests), `dl_concurrency=2`, `io_concurrency=1`
+    let before_range = server.range_count.load(Ordering::SeqCst);
+    let out_hdd = env.run_hk_with_env(
+        &["-v", "--hdd", "install", "--force", "--no-cache", "hddpkg"],
+        &[("HAYAKU_RANGE_THRESHOLD", "100")],
+    );
+    assert!(
+        out_hdd.status.success(),
+        "HDD install failed: {}",
+        String::from_utf8_lossy(&out_hdd.stderr)
+    );
+    let hdd_stderr = String::from_utf8_lossy(&out_hdd.stderr);
+    assert!(
+        hdd_stderr.contains("dl_concurrency=2 io_concurrency=1 chunks=1 hdd_mode=true"),
+        "unexpected HDD pipeline log: {hdd_stderr}"
+    );
+    assert_eq!(
+        server.range_count.load(Ordering::SeqCst),
+        before_range,
+        "HDD mode must use single-stream sequential download (no Range slices)"
+    );
+    assert_eq!(
+        fs::read(env.root.join("apps/hddpkg/current/data.bin")).unwrap(),
+        big_payload
+    );
+
+    // 3. Persistent `config.json` `"hdd_mode": true`, plus `HAYAKU_HDD_MODE=0` single-run override
+    fs::write(&env.config_file, r#"{"hdd_mode": true}"#).unwrap();
+    let out_cfg = env.run_hk_with_env(
+        &["-v", "install", "--force", "--no-cache", "hddpkg"],
+        &[("HAYAKU_RANGE_THRESHOLD", "100")],
+    );
+    assert!(out_cfg.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_cfg.stderr)
+            .contains("dl_concurrency=2 io_concurrency=1 chunks=1 hdd_mode=true")
+    );
+    assert_eq!(server.range_count.load(Ordering::SeqCst), before_range);
+
+    let out_override = env.run_hk_with_env(
+        &["-v", "install", "--force", "--no-cache", "hddpkg"],
+        &[("HAYAKU_HDD_MODE", "0"), ("HAYAKU_RANGE_THRESHOLD", "100")],
+    );
+    assert!(out_override.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_override.stderr)
+            .contains("dl_concurrency=4 io_concurrency=2 chunks=4 hdd_mode=false")
+    );
+    assert!(server.range_count.load(Ordering::SeqCst) > before_range);
+}

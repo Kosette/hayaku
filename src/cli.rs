@@ -21,6 +21,10 @@ pub struct Cli {
     #[arg(short = 'j', long, global = true)]
     pub jobs: Option<usize>,
 
+    /// Opt-in HDD-friendly mode (sequential downloads and disk I/O to minimize fragmentation)
+    #[arg(long, global = true)]
+    pub hdd: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -213,9 +217,9 @@ pub struct InstallArgs {
     #[arg(long)]
     pub no_scripts: bool,
 
-    /// Number of parallel range chunks per large download
-    #[arg(long, default_value_t = 4)]
-    pub chunks: usize,
+    /// Number of parallel range chunks per large download (default: 4, or 1 with --hdd)
+    #[arg(long)]
+    pub chunks: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -259,9 +263,9 @@ pub struct UpdateArgs {
     #[arg(long)]
     pub no_scripts: bool,
 
-    /// Number of parallel range chunks per large download
-    #[arg(long, default_value_t = 4)]
-    pub chunks: usize,
+    /// Number of parallel range chunks per large download (default: 4, or 1 with --hdd)
+    #[arg(long)]
+    pub chunks: Option<usize>,
 }
 
 #[derive(Debug, Args)]

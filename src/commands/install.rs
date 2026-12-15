@@ -154,7 +154,7 @@ pub async fn run(paths: &ScoopPaths, args: InstallArgs, cancel: CancellationToke
         skip_hash: args.skip,
         no_scripts: args.no_scripts,
         quiet: false,
-        chunks: args.chunks,
+        chunks: args.chunks.unwrap_or_else(|| paths.default_chunks()).max(1),
     };
 
     execute_plan(paths, plan, opts, cancel).await
@@ -184,11 +184,11 @@ pub async fn execute_plan(
     })
     .await;
 
-    let io_concurrency = std::env::var("HAYAKU_IO_THREADS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(2)
-        .clamp(1, 8);
+    let io_concurrency = paths.io_concurrency();
+    ui::verbose(&format!(
+        "pipeline: dl_concurrency={} io_concurrency={} chunks={} hdd_mode={}",
+        paths.max_jobs, io_concurrency, opts.chunks, paths.hdd_mode
+    ));
 
     let ctx = Arc::new(PipelineCtx {
         paths: paths.clone(),

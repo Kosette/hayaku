@@ -160,7 +160,7 @@ pub async fn run(paths: &ScoopPaths, args: UpdateArgs, cancel: CancellationToken
             skip_hash: args.skip,
             no_scripts: args.no_scripts,
             quiet: args.quiet,
-            chunks: args.chunks,
+            chunks: args.chunks.unwrap_or_else(|| paths.default_chunks()).max(1),
         };
         execute_plan(paths, plan, opts, cancel.clone()).await?;
     }

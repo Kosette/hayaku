@@ -18,6 +18,8 @@ pub struct ScoopConfig {
     pub scoop_repo: Option<String>,
     pub proxy: Option<String>,
     pub user_agent: Option<String>,
+    /// Opt-in HDD-friendly mode: serializes disk I/O and forces single-stream sequential downloads.
+    pub hdd_mode: Option<bool>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -31,12 +33,16 @@ pub struct ScoopPaths {
     pub config_path: PathBuf,
     pub config: ScoopConfig,
     pub max_jobs: usize,
+    pub hdd_mode: bool,
 }
 
 impl ScoopPaths {
-    pub fn discover(jobs_override: Option<usize>) -> Result<Self> {
+    pub fn discover(jobs_override: Option<usize>, hdd_flag: bool) -> Result<Self> {
         let config_path = resolve_config_path();
         let config = load_config(&config_path)?;
+
+        let hdd_mode = resolve_hdd_mode(hdd_flag, config.hdd_mode);
+        crate::core::fs_ops::configure_hdd_mode(hdd_mode);
 
         let root = std::env::var_os("SCOOP")
             .filter(|v| !v.is_empty())
@@ -69,9 +75,11 @@ impl ScoopPaths {
             .or_else(|| config.cache_path.clone())
             .unwrap_or_else(|| root.join("cache"));
 
-        let default_jobs = std::thread::available_parallelism()
-            .map(|n| (n.get() * 2).clamp(4, 16))
-            .unwrap_or(8);
+        // Default concurrent download / bucket-sync jobs:
+        // - Standard (SSD): 4 (saturates typical broadband without 16-way interleaved disk writes)
+        // - Opt-in HDD mode: 2 (minimizes seek contention while keeping network pipelined)
+        // Explicit `-j / --jobs` always overrides.
+        let default_jobs = if hdd_mode { 2 } else { 4 };
 
         Ok(Self {
             root,
@@ -80,7 +88,22 @@ impl ScoopPaths {
             config_path,
             config,
             max_jobs: jobs_override.unwrap_or(default_jobs).max(1),
+            hdd_mode,
         })
+    }
+
+    /// Effective concurrent disk extraction/deletion workers (`HAYAKU_IO_THREADS` overrides).
+    pub fn io_concurrency(&self) -> usize {
+        std::env::var("HAYAKU_IO_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(if self.hdd_mode { 1 } else { 2 })
+            .clamp(1, 8)
+    }
+
+    /// Default parallel HTTP Range slices per large download (`1` in HDD mode to avoid NTFS VDL zero-fill).
+    pub fn default_chunks(&self) -> usize {
+        if self.hdd_mode { 1 } else { 4 }
     }
 
     pub fn from_root(root: PathBuf) -> Self {
@@ -93,7 +116,8 @@ impl ScoopPaths {
             cache,
             config_path,
             config: ScoopConfig::default(),
-            max_jobs: 8,
+            max_jobs: 4,
+            hdd_mode: false,
         }
     }
 
@@ -222,4 +246,47 @@ fn load_config(path: &Path) -> Result<ScoopConfig> {
         context: path.display().to_string(),
         source: e,
     })
+}
+
+/// Resolve opt-in HDD mode with explicit precedence:
+/// CLI `--hdd` > `HAYAKU_HDD_MODE` env var (`1`/`true`/`0`/`false`) > `config.json` `"hdd_mode"` > `false`.
+fn resolve_hdd_mode(cli_flag: bool, config_opt: Option<bool>) -> bool {
+    if cli_flag {
+        return true;
+    }
+    if let Ok(env_val) = std::env::var("HAYAKU_HDD_MODE")
+        && let Some(parsed) = parse_env_bool(&env_val)
+    {
+        return parsed;
+    }
+    config_opt.unwrap_or(false)
+}
+
+fn parse_env_bool(val: &str) -> Option<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_env_bool_and_hdd_precedence() {
+        assert_eq!(parse_env_bool("1"), Some(true));
+        assert_eq!(parse_env_bool("TRUE"), Some(true));
+        assert_eq!(parse_env_bool("yes"), Some(true));
+        assert_eq!(parse_env_bool("0"), Some(false));
+        assert_eq!(parse_env_bool("false"), Some(false));
+        assert_eq!(parse_env_bool("off"), Some(false));
+        assert_eq!(parse_env_bool(""), None);
+        assert_eq!(parse_env_bool("maybe"), None);
+
+        // CLI flag always enables HDD mode
+        assert!(resolve_hdd_mode(true, None));
+        assert!(resolve_hdd_mode(true, Some(false)));
+    }
 }

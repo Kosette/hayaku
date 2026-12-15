@@ -447,10 +447,20 @@ async fn download_single_pass_streaming(
         ui::make_spinner(ctx.mp, app, "downloading...")
     };
 
+    const MAX_STREAM_PREALLOC: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB cap against bogus headers
+
     let file = tokio::fs::File::create(dest)
         .await
         .map_err(|e| HayakuError::io_path(dest, e))?;
+    // Pre-allocate contiguous extents before sequential streaming from offset 0
+    // (zero NTFS VDL zero-fill overhead since writes advance strictly sequentially).
+    let preallocated = if total > 0 && total <= MAX_STREAM_PREALLOC {
+        file.set_len(total).await.is_ok()
+    } else {
+        false
+    };
     let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
+    let mut written: u64 = 0;
 
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = tokio::select! {
@@ -471,13 +481,23 @@ async fn download_single_pass_streaming(
             .write_all(&chunk)
             .await
             .map_err(|e| HayakuError::io_path(dest, e))?;
-        pb.inc(chunk.len() as u64);
+        let n = chunk.len() as u64;
+        written = written.saturating_add(n);
+        pb.inc(n);
     }
 
     writer
         .flush()
         .await
         .map_err(|e| HayakuError::io_path(dest, e))?;
+    // Defensive guard: if server over-reported Content-Length, trim any trailing preallocated bytes
+    if preallocated && written < total {
+        writer
+            .get_ref()
+            .set_len(written)
+            .await
+            .map_err(|e| HayakuError::io_path(dest, e))?;
+    }
     pb.finish_and_clear();
 
     if let Some((h, expected_hex)) = hasher {

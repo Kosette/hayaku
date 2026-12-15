@@ -2,21 +2,34 @@ use rayon::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use crate::error::{HayakuError, Result};
 use crate::platform;
 
+static HDD_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Configure opt-in HDD mode prior to first `io_pool()` initialization.
+pub fn configure_hdd_mode(enabled: bool) {
+    HDD_MODE.store(enabled, Ordering::Relaxed);
+}
+
+pub fn is_hdd_mode() -> bool {
+    HDD_MODE.load(Ordering::Relaxed)
+}
+
 /// Shared bounded thread pool for disk-heavy operations (deletion, bucket scanning).
-/// Caps concurrency (default 2 threads, override via `HAYAKU_IO_THREADS`) to prevent
-/// HDD head thrashing and Windows NTFS MFT lock contention on high-core machines.
+/// Caps concurrency (default 2 threads, or 1 in opt-in HDD mode; override via `HAYAKU_IO_THREADS`)
+/// to prevent HDD head thrashing and Windows NTFS MFT lock contention on high-core machines.
 pub fn io_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
+        let default_threads = if is_hdd_mode() { 1 } else { 2 };
         let threads = std::env::var("HAYAKU_IO_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(2)
+            .unwrap_or(default_threads)
             .clamp(1, 8);
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
@@ -57,9 +70,9 @@ pub fn remove_dir_parallel_safe(path: &Path) -> Result<()> {
         Err(e) => return Err(HayakuError::io_path(path, e)),
     };
 
-    // Small directories delete faster sequentially with zero scheduling overhead;
-    // large directories use the bounded I/O pool to avoid HDD seek thrashing.
-    if entries.len() <= 16 {
+    // Small directories and opt-in HDD mode delete strictly sequentially on a single head;
+    // large directories on SSDs use the bounded I/O pool.
+    if is_hdd_mode() || entries.len() <= 16 {
         for child in &entries {
             remove_dir_parallel_safe(child)?;
         }

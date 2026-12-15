@@ -36,13 +36,15 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli, cancel: CancellationToken) -> hayaku::error::Result<()> {
-    let paths = ScoopPaths::discover(cli.jobs)?;
+    let paths = ScoopPaths::discover(cli.jobs, cli.hdd)?;
     ui::verbose(&format!(
-        "scoop_root={} global_root={} cache={} jobs={}",
+        "scoop_root={} global_root={} cache={} jobs={} io_threads={} hdd_mode={}",
         paths.root.display(),
         paths.global_root.display(),
         paths.cache.display(),
-        paths.max_jobs
+        paths.max_jobs,
+        paths.io_concurrency(),
+        paths.hdd_mode
     ));
 
     match cli.command {

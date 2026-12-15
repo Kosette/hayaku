@@ -9,7 +9,40 @@ use crate::core::fs_ops::{
 use crate::error::{HayakuError, Result};
 
 const EXTRACT_WRITE_BUF: usize = 64 * 1024;
+const EXTRACT_PREALLOC_MIN: u64 = 64 * 1024; // avoid syscall overhead on tiny MFT-resident files
+const EXTRACT_PREALLOC_MAX: u64 = 512 * 1024 * 1024; // 512 MiB cap against spoofed headers
 const LZMA_MEM_LIMIT_KB: u32 = 512 * 1024; // 512 MiB dictionary cap against decompression bombs
+
+/// Stream an archive entry to `out_path` with a 64 KiB `BufWriter`, pre-allocating contiguous
+/// extents for medium/large files (`64 KiB..=512 MiB`) and trimming if actual output is shorter.
+fn write_stream_preallocated<R: io::Read>(
+    reader: &mut R,
+    out_path: &Path,
+    declared_size: Option<u64>,
+) -> Result<()> {
+    let out_file = File::create(out_path).map_err(|e| HayakuError::io_path(out_path, e))?;
+    let preallocated = match declared_size {
+        Some(sz) if (EXTRACT_PREALLOC_MIN..=EXTRACT_PREALLOC_MAX).contains(&sz) => {
+            out_file.set_len(sz).is_ok()
+        }
+        _ => false,
+    };
+    let mut writer = BufWriter::with_capacity(EXTRACT_WRITE_BUF, out_file);
+    let copied = io::copy(reader, &mut writer).map_err(|e| HayakuError::io_path(out_path, e))?;
+    writer
+        .flush()
+        .map_err(|e| HayakuError::io_path(out_path, e))?;
+    if preallocated
+        && let Some(sz) = declared_size
+        && copied < sz
+    {
+        writer
+            .get_ref()
+            .set_len(copied)
+            .map_err(|e| HayakuError::io_path(out_path, e))?;
+    }
+    Ok(())
+}
 
 /// Options controlling archive extraction behavior.
 #[derive(Debug, Clone, Copy)]
@@ -371,13 +404,8 @@ fn extract_zip(archive_path: &Path, dest_dir: &Path, extract_prefix: Option<&str
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| HayakuError::io_path(parent, e))?;
             }
-            let out_file =
-                File::create(&out_path).map_err(|e| HayakuError::io_path(&out_path, e))?;
-            let mut writer = BufWriter::with_capacity(EXTRACT_WRITE_BUF, out_file);
-            io::copy(&mut entry, &mut writer).map_err(|e| HayakuError::io_path(&out_path, e))?;
-            writer
-                .flush()
-                .map_err(|e| HayakuError::io_path(&out_path, e))?;
+            let declared = entry.size();
+            write_stream_preallocated(&mut entry, &out_path, Some(declared))?;
 
             #[cfg(unix)]
             {
@@ -435,13 +463,8 @@ fn extract_tar_reader<R: io::Read>(
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| HayakuError::io_path(parent, e))?;
             }
-            let out_file =
-                File::create(&out_path).map_err(|e| HayakuError::io_path(&out_path, e))?;
-            let mut writer = BufWriter::with_capacity(EXTRACT_WRITE_BUF, out_file);
-            io::copy(&mut entry, &mut writer).map_err(|e| HayakuError::io_path(&out_path, e))?;
-            writer
-                .flush()
-                .map_err(|e| HayakuError::io_path(&out_path, e))?;
+            let declared = entry.header().size().ok();
+            write_stream_preallocated(&mut entry, &out_path, declared)?;
 
             #[cfg(unix)]
             {
