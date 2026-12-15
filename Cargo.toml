@@ -1,6 +1,6 @@
 [package]
 name = "hayaku"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Blazing-fast, non-blocking pure-Rust native replacement for Scoop"
 license = "MIT"
@@ -92,9 +92,7 @@ windows = { version = "0.101", features = [
 ] }
 
 [target.'cfg(not(windows))'.dependencies]
-reqwest = { version = "0.13", default-features = false, features = [
-  "rustls",
-] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 
 [profile.release]
 opt-level = 3
