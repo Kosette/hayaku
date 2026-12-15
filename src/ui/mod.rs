@@ -15,12 +15,32 @@ pub fn format_local_timestamp(ts: Option<i64>) -> String {
 }
 
 static COLOR_ENABLED: AtomicBool = AtomicBool::new(true);
+static VERBOSE_ENABLED: AtomicBool = AtomicBool::new(false);
 
 pub fn init_color(no_color_flag: bool) {
     let env_no_color = std::env::var_os("NO_COLOR").is_some();
     let is_tty = io::stdout().is_terminal();
     let enabled = !no_color_flag && !env_no_color && is_tty;
     COLOR_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn init_verbose(verbose_flag: bool) {
+    let env_verbose = std::env::var("HAYAKU_VERBOSE")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
+        .unwrap_or(false);
+    VERBOSE_ENABLED.store(verbose_flag || env_verbose, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn is_verbose() -> bool {
+    VERBOSE_ENABLED.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn verbose(msg: &str) {
+    if is_verbose() {
+        eprintln!("{}", style_dim(&format!("[verbose] {msg}")));
+    }
 }
 
 #[inline]

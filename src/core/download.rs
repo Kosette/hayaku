@@ -199,20 +199,42 @@ pub async fn download_item(
 
     // 2. Cache hit fast path
     if !ctx.opts.no_cache && cache_path.is_file() {
-        if ctx.opts.skip_hash || item.hash.is_none() {
+        let expected_hash = if ctx.opts.skip_hash {
+            None
+        } else {
+            item.hash.clone()
+        };
+        let Some(expected) = expected_hash else {
+            ui::verbose(&format!(
+                "download cache hit (no hash check): {}",
+                cache_path.display()
+            ));
             return Ok(cache_path);
-        }
+        };
         let cp = cache_path.clone();
-        let expected = item.hash.clone().unwrap();
         let check = tokio::task::spawn_blocking(move || verify_file_hash(&cp, &expected))
             .await
             .map_err(|e| HayakuError::Other(e.to_string()))?;
         if check.is_ok() {
+            ui::verbose(&format!(
+                "download cache hit (verified): {}",
+                cache_path.display()
+            ));
             return Ok(cache_path);
         }
+        ui::verbose(&format!(
+            "download cache hash mismatch, re-downloading: {}",
+            cache_path.display()
+        ));
         // Corrupted cache entry: remove and re-download cleanly
         let _ = tokio::fs::remove_file(&cache_path).await;
     }
+
+    ui::verbose(&format!(
+        "downloading {} -> {}",
+        item.fetch_url,
+        cache_path.display()
+    ));
 
     let tmp_path = cache_path.with_extension(format!(
         "download.{}",

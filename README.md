@@ -18,8 +18,13 @@ A standalone, pure-Rust CLI replacement for [Scoop](https://scoop.sh) on Windows
 | `hk uninstall <app>...` | `rm` | Check reverse dependencies, run uninstall hooks, unlink `persist`/`current`, remove app directory, optional `--purge` (`-g`, `-p`, `--no-scripts`) |
 | `hk cleanup [* \| <app>...]` | — | Safely remove old installed versions (never touches `persist/`), optional `-k`/`--cache`, `-a`, `-g` |
 | `hk cache <show\|rm> [* \| <app>...]` | — | Inspect cached downloads (`--json`) or remove cached archives (`-a`/`--all`) |
+| `hk hold <app>...` | — | Hold app(s) so `hk update` skips them (`-g`) |
+| `hk unhold <app>...` | — | Release held app(s) so `hk update` upgrades them again (`-g`) |
+| `hk reset [* \| <app[@ver]>...]` | — | Repair broken `current`/persist/shims/shortcuts/env or switch to another installed version (`-a`, `-g`) |
+| `hk which <command>` | — | Locate a command in Scoop `shims/` (resolving `.shim` targets) or `PATH` |
+| `hk prefix <app>` | — | Print the `current` installation directory of an installed app (`-g`) |
 
-Global flags: `--no-color`, `-j / --jobs <N>`. Environment overrides: `HAYAKU_IO_THREADS` (disk I/O concurrency, default `2`), `HAYAKU_RANGE_THRESHOLD` (ranged download threshold in bytes, default `16 MiB`).
+Global flags: `--no-color`, `-v / --verbose` (diagnostic trace to stderr; also `HAYAKU_VERBOSE=1`), `-j / --jobs <N>`. Environment overrides: `HAYAKU_IO_THREADS` (disk I/O concurrency, default `2`), `HAYAKU_RANGE_THRESHOLD` (ranged download threshold in bytes, default `16 MiB`).
 
 ## Manifest & Archive Support
 
@@ -35,17 +40,17 @@ Global flags: `--no-color`, `-j / --jobs <N>`. Environment overrides: `HAYAKU_IO
 - **Async DAG pipeline (`tokio`)**: Network downloads overlap concurrently (HTTP/2 with 1 MiB write-coalesced parallel `Range` chunks for archives ≥ 16 MiB and automatic single-stream fallback), while disk extraction and deletion are bounded separately (`HAYAKU_IO_THREADS`, default `2`) to stay responsive on mechanical HDDs.
 - **Safety & Windows integration**:
   - Rejects path traversal in app/bucket/version names, archive entries (zip-slip), `extract_to`, `persist`, `bin`, `shortcuts`, and `psmodule`.
-  - Unlinks NTFS junctions/symlinks without traversing into `persist/` during reinstall, cleanup, or uninstall.
+  - Unlinks NTFS junctions/symlinks without traversing into `persist/` during reinstall, cleanup, reset, or uninstall.
   - Uses per-app advisory file locks (`cache/.locks/`) so read queries and independent app operations do not block each other.
   - Serializes lifecycle scripts and Registry environment updates (preserving `REG_EXPAND_SZ`), ensures `shims/` is on `PATH`, propagates `env_set`/`env_add_path` before `post_install`, and broadcasts `WM_SETTINGCHANGE` once per command.
   - Creates Start Menu `.lnk` shortcuts via native Windows COM (`IShellLinkW`).
 
 ## Known Limitations
 
-- **Unimplemented Scoop subcommands**: Commands outside the 11 listed above (e.g., `config`, `hold`/`unhold`, `reset`, `which`, `export`/`import`, `checkup`, `shim`) are not implemented and return an error rather than invoking `scoop`.
-- **Version pinning (`app@version`)**: The syntax is parsed, but installing historical versions from Git history is not yet implemented.
+- **Unimplemented Scoop subcommands**: Commands outside the 16 listed above (e.g., `config`, `export`/`import`, `checkup`, `shim`, `virustotal`) are not implemented and return an error rather than invoking `scoop`.
+- **Version pinning (`app@version`)**: Switching between already-installed versions works via `hk reset <app>@<version>`, while installing historical versions from Git history via `hk install <app>@<version>` is not yet implemented.
 - **PowerShell lifecycle scripts**: Scripts receive standard Scoop variables and common helper functions (`Add-Path`, `Remove-Path`, `Get-EnvVar`, `Set-EnvVar`, `env_add_path`, `env_rm_path`, `ensure`, `info`, `warn`, `error`, `success`, `bucketsdir`, `appdir`, `persistdir`, `shimdir`, `versiondir`, `installed`, `fname`, `is_admin`). Manifests calling internal Scoop PowerShell functions outside this set may fail and can be skipped with `--no-scripts`.
-- **Install metadata filenames**: `hk` writes `scoop-manifest.json` and `scoop-install.json` (and reads both `scoop-*.json` and Scoop's `manifest.json`/`install.json`).
+- **Install metadata filenames**: `hk` writes `scoop-manifest.json` and `scoop-install.json` (and reads/updates both `scoop-*.json` and Scoop's `manifest.json`/`install.json`).
 - **`hk status`**: Always compares against local buckets (`--local` is accepted for CLI compatibility).
 
 ## Building & Testing

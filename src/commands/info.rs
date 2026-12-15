@@ -123,7 +123,7 @@ pub async fn run(paths: &ScoopPaths, args: InfoArgs) -> Result<()> {
             .collect();
         row("Suggestions", &summary.join("; "))?;
     }
-    if args.verbose {
+    if ui::is_verbose() {
         row("Manifest", &report.manifest_path)?;
         for (idx, dl) in resolved.downloads.iter().enumerate() {
             row(&format!("URL[{}]", idx), &dl.fetch_url)?;

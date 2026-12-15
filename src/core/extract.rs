@@ -121,6 +121,13 @@ pub fn extract_archive(
 
     let lower = logical_filename.to_ascii_lowercase();
     let norm_prefix = normalize_extract_prefix(opts.extract_dir);
+    crate::ui::verbose(&format!(
+        "extract {} ({}) -> {} (extract_dir={:?})",
+        archive_path.display(),
+        logical_filename,
+        target_dir.display(),
+        norm_prefix
+    ));
 
     if opts.innosetup && lower.ends_with(".exe") {
         extract_innosetup(

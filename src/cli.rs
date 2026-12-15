@@ -13,6 +13,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_color: bool,
 
+    /// Enable verbose diagnostic logging (and extra details in `hk info`)
+    #[arg(short = 'v', long, global = true)]
+    pub verbose: bool,
+
     /// Maximum concurrent network/bucket tasks
     #[arg(short = 'j', long, global = true)]
     pub jobs: Option<usize>,
@@ -61,6 +65,21 @@ pub enum Commands {
     /// Inspect or remove cached download archives
     Cache(CacheArgs),
 
+    /// Hold app(s) to disable automatic updates
+    Hold(HoldArgs),
+
+    /// Unhold app(s) to re-enable automatic updates
+    Unhold(HoldArgs),
+
+    /// Reset app(s) to repair links/shims/env or switch installed versions
+    Reset(ResetArgs),
+
+    /// Locate a command in Scoop shims or PATH (resolving shim targets)
+    Which(WhichArgs),
+
+    /// Print the installation directory (`current`) of an installed app
+    Prefix(PrefixArgs),
+
     /// Catch-all for unimplemented Scoop subcommands (pure-native mode)
     #[command(external_subcommand)]
     External(Vec<String>),
@@ -108,10 +127,6 @@ pub struct CatArgs {
 pub struct InfoArgs {
     /// App specification (<app> or <bucket>/<app>)
     pub app: String,
-
-    /// Show verbose details (hashes, URLs, scripts)
-    #[arg(short, long)]
-    pub verbose: bool,
 
     /// Output as JSON
     #[arg(long)]
@@ -311,4 +326,45 @@ pub enum CacheAction {
         #[arg(short = 'a', long)]
         all: bool,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct HoldArgs {
+    /// App(s) to hold or unhold
+    #[arg(required = true)]
+    pub apps: Vec<String>,
+
+    /// Target globally installed app(s)
+    #[arg(short = 'g', long)]
+    pub global: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ResetArgs {
+    /// Apps to reset (`<app>`, `<app>@<version>`, `*`, or `--all`)
+    pub apps: Vec<String>,
+
+    /// Reset all installed apps
+    #[arg(short = 'a', long)]
+    pub all: bool,
+
+    /// Target globally installed app(s)
+    #[arg(short = 'g', long)]
+    pub global: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct WhichArgs {
+    /// Command or executable name to locate
+    pub command: String,
+}
+
+#[derive(Debug, Args)]
+pub struct PrefixArgs {
+    /// Installed app name
+    pub app: String,
+
+    /// Look up globally installed app
+    #[arg(short = 'g', long)]
+    pub global: bool,
 }

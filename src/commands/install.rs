@@ -72,7 +72,7 @@ impl SharedEnvSync {
     }
 
     fn snapshot(&self) -> (Vec<(String, String)>, Vec<PathBuf>) {
-        let guard = self.live_env.lock().unwrap();
+        let guard = self.live_env.lock().unwrap_or_else(|e| e.into_inner());
         let vars = guard
             .vars
             .iter()
@@ -82,7 +82,7 @@ impl SharedEnvSync {
     }
 
     fn record(&self, added_paths: &[PathBuf], set_vars: &[(String, String)]) {
-        let mut guard = self.live_env.lock().unwrap();
+        let mut guard = self.live_env.lock().unwrap_or_else(|e| e.into_inner());
         for p in added_paths.iter().rev() {
             if !guard.paths.contains(p) {
                 guard.paths.insert(0, p.clone());

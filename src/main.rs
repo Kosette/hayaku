@@ -12,6 +12,7 @@ use hayaku::ui;
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     ui::init_color(cli.no_color);
+    ui::init_verbose(cli.verbose);
 
     let cancel = CancellationToken::new();
     let cancel_signal = cancel.clone();
@@ -36,6 +37,13 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli, cancel: CancellationToken) -> hayaku::error::Result<()> {
     let paths = ScoopPaths::discover(cli.jobs)?;
+    ui::verbose(&format!(
+        "scoop_root={} global_root={} cache={} jobs={}",
+        paths.root.display(),
+        paths.global_root.display(),
+        paths.cache.display(),
+        paths.max_jobs
+    ));
 
     match cli.command {
         Commands::List(args) => commands::list::run(&paths, args).await,
@@ -49,6 +57,11 @@ async fn run(cli: Cli, cancel: CancellationToken) -> hayaku::error::Result<()> {
         Commands::Uninstall(args) => commands::uninstall::run(&paths, args).await,
         Commands::Cleanup(args) => commands::cleanup::run(&paths, args).await,
         Commands::Cache(args) => commands::cache::run(&paths, args).await,
+        Commands::Hold(args) => commands::hold::run_hold(&paths, args).await,
+        Commands::Unhold(args) => commands::hold::run_unhold(&paths, args).await,
+        Commands::Reset(args) => commands::reset::run(&paths, args).await,
+        Commands::Which(args) => commands::which::run(&paths, args).await,
+        Commands::Prefix(args) => commands::prefix::run(&paths, args).await,
         Commands::External(args) => {
             let cmd = args.first().cloned().unwrap_or_default();
             Err(HayakuError::UnsupportedCommand(cmd))

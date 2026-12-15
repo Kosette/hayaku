@@ -189,6 +189,55 @@ pub fn write_install_info(dir: &Path, info: &InstallInfo) -> Result<()> {
     Ok(())
 }
 
+/// Atomically toggle `hold` in an app's install metadata (`scoop-install.json` or `install.json`),
+/// preserving all existing fields and keeping both metadata filenames in sync if both exist.
+pub fn set_app_hold(current_dir: &Path, hold: bool) -> Result<()> {
+    let target = resolve_install_json(current_dir);
+    let mut obj = if target.is_file() {
+        let raw = fs::read_to_string(&target).map_err(|e| HayakuError::io_path(&target, e))?;
+        match serde_json::from_str::<serde_json::Value>(crate::core::fs_ops::strip_utf8_bom_str(
+            &raw,
+        )) {
+            Ok(serde_json::Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        }
+    } else {
+        serde_json::Map::new()
+    };
+
+    if hold {
+        obj.insert("hold".to_string(), serde_json::Value::Bool(true));
+    } else {
+        obj.remove("hold");
+    }
+
+    let content = serde_json::to_string_pretty(&serde_json::Value::Object(obj)).map_err(|e| {
+        HayakuError::Json {
+            context: target.display().to_string(),
+            source: e,
+        }
+    })?;
+
+    let tmp = target.with_extension("json.tmp");
+    fs::write(&tmp, &content).map_err(|e| HayakuError::io_path(&tmp, e))?;
+    fs::rename(&tmp, &target).map_err(|e| HayakuError::io_path(&target, e))?;
+
+    // If both `scoop-install.json` and `install.json` coexist, keep the sibling in sync
+    let sibling = if target
+        .file_name()
+        .is_some_and(|n| n == "scoop-install.json")
+    {
+        current_dir.join("install.json")
+    } else {
+        current_dir.join("scoop-install.json")
+    };
+    if sibling.is_file() {
+        let sib_tmp = sibling.with_extension("json.tmp");
+        let _ = fs::write(&sib_tmp, &content).and_then(|_| fs::rename(&sib_tmp, &sibling));
+    }
+    Ok(())
+}
+
 /// List all version directories installed under `apps/<app>` (excluding `current` and hidden temp dirs).
 pub fn list_app_versions(app_dir: &Path) -> Vec<String> {
     let Ok(rd) = fs::read_dir(app_dir) else {
