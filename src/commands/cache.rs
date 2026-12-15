@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
@@ -6,8 +7,10 @@ use std::time::Duration;
 
 use crate::cli::{CacheAction, CacheArgs};
 use crate::config::ScoopPaths;
-use crate::core::fs_ops::cleanup_stale_temp_entries;
+use crate::core::fs_ops::{cleanup_stale_temp_entries, validate_path_segment};
+use crate::core::lock::AppLock;
 use crate::error::{HayakuError, Result};
+use crate::manifest::spec::AppSpec;
 use crate::ui;
 
 #[derive(Debug, Clone, Serialize)]
@@ -29,7 +32,7 @@ pub async fn run(paths: &ScoopPaths, args: CacheArgs) -> Result<()> {
 
 async fn run_show(paths: &ScoopPaths, apps: &[String], json: bool) -> Result<()> {
     let paths_c = paths.clone();
-    let filter = normalize_app_filter(apps, false);
+    let filter = normalize_app_filter(apps, false)?;
     let entries =
         tokio::task::spawn_blocking(move || scan_cache_entries(&paths_c, filter.as_deref()))
             .await
@@ -96,7 +99,7 @@ async fn run_rm(paths: &ScoopPaths, apps: &[String], all: bool) -> Result<()> {
         ));
     }
 
-    let filter = normalize_app_filter(apps, remove_all);
+    let filter = normalize_app_filter(apps, remove_all)?;
     let paths_c = paths.clone();
     let (removed_files, freed_bytes) =
         tokio::task::spawn_blocking(move || remove_cache_for_apps(&paths_c, filter.as_deref()))
@@ -118,19 +121,54 @@ async fn run_rm(paths: &ScoopPaths, apps: &[String], all: bool) -> Result<()> {
 }
 
 /// Remove cached download files matching `apps` (or all cached files when `apps` is `None`).
-/// Preserves hayaku's binary index cache (`.hayaku-index.bin`) and `.locks/`.
+/// Preserves hayaku's binary index cache (`.hayaku-index.bin`), `.locks/`, and any non-Scoop files.
+/// Acquires per-app `AppLock` before deleting so active installs/updates are never raced.
 pub(crate) fn remove_cache_for_apps(
     paths: &ScoopPaths,
     apps: Option<&[String]>,
 ) -> Result<(usize, u64)> {
     let entries = scan_cache_entries(paths, apps);
+    let mut by_app: BTreeMap<String, Vec<CacheEntry>> = BTreeMap::new();
+    for entry in entries {
+        by_app
+            .entry(entry.name.to_ascii_lowercase())
+            .or_default()
+            .push(entry);
+    }
+
     let mut removed = 0usize;
     let mut freed = 0u64;
 
-    for entry in entries {
-        if fs::remove_file(&entry.path).is_ok() {
-            removed += 1;
-            freed = freed.saturating_add(entry.size_bytes);
+    for (app_key, app_entries) in by_app {
+        if validate_path_segment(&app_key, "cache app name").is_err() {
+            continue;
+        }
+        let Ok(_lock) = AppLock::try_acquire(paths, &app_key) else {
+            eprintln!(
+                "{}",
+                ui::style_yellow(&format!(
+                    "WARN  Skipping cached files for locked app '{app_key}'."
+                ))
+            );
+            continue;
+        };
+
+        for entry in app_entries {
+            match fs::remove_file(&entry.path) {
+                Ok(()) => {
+                    removed += 1;
+                    freed = freed.saturating_add(entry.size_bytes);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "{}",
+                        ui::style_yellow(&format!(
+                            "WARN  Failed to remove cached file '{}': {e}",
+                            entry.file
+                        ))
+                    );
+                }
+            }
         }
     }
 
@@ -142,23 +180,22 @@ pub(crate) fn remove_cache_for_apps(
     Ok((removed, freed))
 }
 
-fn normalize_app_filter(apps: &[String], all: bool) -> Option<Vec<String>> {
-    if all || apps.is_empty() || apps.iter().any(|a| a == "*") {
-        return None;
+fn normalize_app_filter(apps: &[String], all: bool) -> Result<Option<Vec<String>>> {
+    let mut has_wildcard = all || apps.is_empty();
+    let mut normalized = Vec::new();
+    for raw in apps {
+        if raw == "*" {
+            has_wildcard = true;
+            continue;
+        }
+        let spec = AppSpec::parse(raw)?;
+        normalized.push(spec.name.to_ascii_lowercase());
     }
-    Some(
-        apps.iter()
-            .map(|a| {
-                a.rsplit('/')
-                    .next()
-                    .unwrap_or(a)
-                    .split('@')
-                    .next()
-                    .unwrap_or(a)
-                    .to_ascii_lowercase()
-            })
-            .collect(),
-    )
+    if has_wildcard {
+        Ok(None)
+    } else {
+        Ok(Some(normalized))
+    }
 }
 
 fn scan_cache_entries(paths: &ScoopPaths, filter: Option<&[String]>) -> Vec<CacheEntry> {
@@ -180,7 +217,10 @@ fn scan_cache_entries(paths: &ScoopPaths, filter: Option<&[String]>) -> Vec<Cach
         if !meta.is_file() {
             continue;
         }
-        let (app_name, version) = parse_cache_filename(&name_str);
+        // Only recognize Scoop-format `<app>#<version>#<url>` cache files so unrelated files are never deleted
+        let Some((app_name, version)) = parse_cache_filename(&name_str) else {
+            continue;
+        };
         if let Some(f) = filter {
             let lower = app_name.to_ascii_lowercase();
             if !f.iter().any(|wanted| wanted == &lower) {
@@ -199,9 +239,16 @@ fn scan_cache_entries(paths: &ScoopPaths, filter: Option<&[String]>) -> Vec<Cach
     entries
 }
 
-fn parse_cache_filename(filename: &str) -> (String, String) {
-    let mut parts = filename.splitn(3, '#');
-    let app = parts.next().unwrap_or(filename).to_string();
-    let ver = parts.next().unwrap_or("-").to_string();
-    (app, ver)
+/// Parse a Scoop cache filename (`<app>#<version>#<encoded_url>`).
+/// Returns `None` for arbitrary/non-Scoop files so `hk cache rm *` never touches user files.
+fn parse_cache_filename(filename: &str) -> Option<(String, String)> {
+    let (app, rest) = filename.split_once('#')?;
+    let (ver, url_part) = rest.split_once('#')?;
+    if app.is_empty() || ver.is_empty() || url_part.is_empty() {
+        return None;
+    }
+    if validate_path_segment(app, "cache app name").is_err() {
+        return None;
+    }
+    Some((app.to_string(), ver.to_string()))
 }

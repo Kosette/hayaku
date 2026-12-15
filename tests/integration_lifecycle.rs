@@ -993,17 +993,75 @@ async fn test_streaming_tar_xz_cleanup_and_cache_commands() {
         "keep-me-safe"
     );
 
-    // 4. `hk cache rm *` removes download caches while keeping `.hayaku-index.bin` intact
+    // 4. `hk cleanup <app> -k` MUST still clean `<app>`'s cache even when no old versions remain!
+    //    First drop a non-Scoop user file into cache/ to verify it is never listed or deleted.
+    let user_note = env.cache.join("my-notes.txt");
+    fs::write(&user_note, "do not delete me").unwrap();
+
+    // Verify `hk cache show` ignores non-Scoop files and rejects traversal specs
+    let show_with_note = env.run_hk(&["cache", "show", "--json"]);
+    assert!(show_with_note.status.success());
+    let show_json: serde_json::Value = serde_json::from_slice(&show_with_note.stdout).unwrap();
+    assert_eq!(show_json["total_files"], 2);
+    let bad_show = env.run_hk(&["cache", "show", "../../etc"]);
+    assert!(!bad_show.status.success());
+    let bad_rm = env.run_hk(&["cache", "rm", "../../etc"]);
+    assert!(!bad_rm.status.success());
+
+    // Hold exclusive AppLock for `xzpkg` and verify `hk cache rm xzpkg` skips it safely
+    let locks_dir = env.cache.join(".locks");
+    fs::create_dir_all(&locks_dir).unwrap();
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(locks_dir.join("xzpkg.lock"))
+        .unwrap();
+    lock_file.try_lock().unwrap();
+    let locked_rm = env.run_hk(&["cache", "rm", "xzpkg"]);
+    assert!(locked_rm.status.success());
+    assert!(
+        String::from_utf8_lossy(&locked_rm.stderr).contains("Skipping cached files for locked app"),
+        "expected lock warning on cache rm, got: {}",
+        String::from_utf8_lossy(&locked_rm.stderr)
+    );
+    let still_two: serde_json::Value =
+        serde_json::from_slice(&env.run_hk(&["cache", "show", "--json"]).stdout).unwrap();
+    assert_eq!(still_two["total_files"], 2);
+    drop(lock_file);
+
+    // Now run `hk cleanup xzpkg -k` with 0 old versions left -> must still delete xzpkg's 2 cache files
     let _ = env.run_hk(&["search", "xzpkg"]); // ensure index exists in cache/
     assert!(env.cache.join(".hayaku-index.bin").is_file());
-    let cache_rm = env.run_hk(&["cache", "rm", "*"]);
+    let cleanup_k = env.run_hk(&["cleanup", "xzpkg", "-k"]);
     assert!(
-        cache_rm.status.success(),
-        "cache rm failed: {}",
-        String::from_utf8_lossy(&cache_rm.stderr)
+        cleanup_k.status.success(),
+        "cleanup -k failed: {}",
+        String::from_utf8_lossy(&cleanup_k.stderr)
     );
     assert!(env.cache.join(".hayaku-index.bin").is_file());
+    assert!(user_note.is_file(), "non-Scoop user file must be preserved");
     let after_show = env.run_hk(&["cache", "show", "--json"]);
     let after_json: serde_json::Value = serde_json::from_slice(&after_show.stdout).unwrap();
     assert_eq!(after_json["total_files"], 0);
+
+    // 5. `hk cache rm *` must also preserve non-Scoop files and `.hayaku-index.bin`
+    let cache_rm_all = env.run_hk(&["cache", "rm", "*"]);
+    assert!(cache_rm_all.status.success());
+    assert!(env.cache.join(".hayaku-index.bin").is_file());
+    assert!(user_note.is_file());
+
+    // 6. Safety: if `current` is broken / cannot be verified, `hk cleanup` must NOT delete version dirs
+    let broken_app = env.root.join("apps/brokenapp");
+    fs::create_dir_all(broken_app.join("1.0.0")).unwrap();
+    fs::write(broken_app.join("1.0.0/keep.txt"), "precious").unwrap();
+    // Create a non-link empty `current` directory with no manifest -> version becomes "unknown"
+    fs::create_dir_all(broken_app.join("current")).unwrap();
+    let cleanup_broken = env.run_hk(&["cleanup", "*"]);
+    assert!(cleanup_broken.status.success());
+    assert!(
+        broken_app.join("1.0.0/keep.txt").is_file(),
+        "cleanup must never delete version dir when active version cannot be verified"
+    );
 }

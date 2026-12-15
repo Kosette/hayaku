@@ -17,6 +17,7 @@ impl AppLock {
         fs::create_dir_all(&locks_dir).map_err(|e| HayakuError::io_path(&locks_dir, e))?;
 
         let sanitized: String = app_name
+            .to_ascii_lowercase()
             .chars()
             .map(|c| {
                 if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
