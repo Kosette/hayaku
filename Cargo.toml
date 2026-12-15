@@ -25,12 +25,8 @@ tokio = { version = "1.54", features = [
 tokio-util = { version = "0.7", features = ["rt"] }
 futures-util = "0.3"
 reqwest = { version = "0.13", default-features = false, features = [
-  "rustls",
   "http2",
   "stream",
-  "gzip",
-  "deflate",
-  "charset",
   "system-proxy",
 ] }
 serde = { version = "1.0", features = ["derive"] }
@@ -46,14 +42,17 @@ sha1 = "0.11"
 md-5 = "0.11"
 hex = "0.4"
 zip = { version = "9.9", default-features = false, features = [
-  "deflate",
-  "time",
+  "deflate-flate2-zlib-rs",
 ] }
 flate2 = { version = "1.1", default-features = false, features = [
   "rust_backend",
 ] }
 tar = "0.4"
-lzma-rs = "0.3"
+lzma-rust2 = { version = "0.26", default-features = false, features = [
+  "std",
+  "optimization",
+  "xz",
+] }
 ruzstd = "0.9"
 bzip2-rs = "0.1"
 sevenz-rust2 = "0.28"
@@ -68,22 +67,33 @@ url = "2.5"
 
 [dev-dependencies]
 tempfile = "3.27"
+lzma-rust2 = { version = "0.26", default-features = false, features = [
+  "std",
+  "encoder",
+  "xz",
+] }
 
 [[bench]]
 name = "perf_bench"
 harness = false
 
 [target.'cfg(windows)'.dependencies]
+reqwest = { version = "0.13", default-features = false, features = [
+  "native-tls",
+] }
 junction = "2.1"
 winreg = "0.56"
-windows-sys = { version = "0.101", features = [
-  "Win32_Foundation",
-  "Win32_UI_WindowsAndMessaging",
-  "Win32_Storage_FileSystem",
-] }
 windows = { version = "0.101", features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(not(windows))'.dependencies]
+reqwest = { version = "0.13", default-features = false, features = [
+  "rustls",
 ] }
 
 [profile.release]

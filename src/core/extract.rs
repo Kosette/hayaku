@@ -1,8 +1,7 @@
 use flate2::read::GzDecoder;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::mpsc;
 
 use crate::core::fs_ops::{
     remove_dir_parallel_safe, safe_join_rel, unique_temp_suffix, validate_path_segment,
@@ -10,87 +9,7 @@ use crate::core::fs_ops::{
 use crate::error::{HayakuError, Result};
 
 const EXTRACT_WRITE_BUF: usize = 64 * 1024;
-const XZ_PIPE_CHUNK: usize = 64 * 1024;
-const XZ_PIPE_SLOTS: usize = 8; // bounded to ~512 KiB RAM, zero disk temp files
-
-struct ChannelWriter {
-    tx: mpsc::SyncSender<Vec<u8>>,
-    buf: Vec<u8>,
-}
-
-impl ChannelWriter {
-    fn new(tx: mpsc::SyncSender<Vec<u8>>) -> Self {
-        Self {
-            tx,
-            buf: Vec::with_capacity(XZ_PIPE_CHUNK),
-        }
-    }
-
-    fn flush_chunk(&mut self) -> io::Result<()> {
-        if self.buf.is_empty() {
-            return Ok(());
-        }
-        let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(XZ_PIPE_CHUNK));
-        self.tx
-            .send(chunk)
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tar consumer closed"))
-    }
-}
-
-impl Write for ChannelWriter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let mut remaining = data;
-        while !remaining.is_empty() {
-            let space = XZ_PIPE_CHUNK - self.buf.len();
-            let take = remaining.len().min(space);
-            self.buf.extend_from_slice(&remaining[..take]);
-            remaining = &remaining[take..];
-            if self.buf.len() >= XZ_PIPE_CHUNK {
-                self.flush_chunk()?;
-            }
-        }
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.flush_chunk()
-    }
-}
-
-struct ChannelReader {
-    rx: mpsc::Receiver<Vec<u8>>,
-    cur: Vec<u8>,
-    pos: usize,
-}
-
-impl ChannelReader {
-    fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
-        Self {
-            rx,
-            cur: Vec::new(),
-            pos: 0,
-        }
-    }
-}
-
-impl Read for ChannelReader {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        while self.pos >= self.cur.len() {
-            match self.rx.recv() {
-                Ok(chunk) => {
-                    self.cur = chunk;
-                    self.pos = 0;
-                }
-                Err(_) => return Ok(0),
-            }
-        }
-        let avail = &self.cur[self.pos..];
-        let n = avail.len().min(out.len());
-        out[..n].copy_from_slice(&avail[..n]);
-        self.pos += n;
-        Ok(n)
-    }
-}
+const LZMA_MEM_LIMIT_KB: u32 = 512 * 1024; // 512 MiB dictionary cap against decompression bombs
 
 /// Options controlling archive extraction behavior.
 #[derive(Debug, Clone, Copy)]
@@ -185,44 +104,20 @@ pub fn extract_archive(
     }
 }
 
-/// Stream `.tar.xz` directly from `lzma_rs` into `tar::Archive` over a bounded in-memory channel,
-/// avoiding both multi-GB RAM buffering and a full uncompressed `.tar` temp file on disk.
+/// Stream `.tar.xz` directly from `lzma_rust2::XzReader` into `tar::Archive`
+/// with zero temporary `.tar` files on disk and bounded dictionary memory.
 fn extract_tar_xz_streaming(
     archive_path: &Path,
     target_dir: &Path,
     extract_prefix: Option<&str>,
 ) -> Result<()> {
     let f = File::open(archive_path).map_err(|e| HayakuError::io_path(archive_path, e))?;
-    let mut reader = BufReader::with_capacity(128 * 1024, f);
-    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(XZ_PIPE_SLOTS);
-
-    std::thread::scope(|s| {
-        let dec_handle = s.spawn(move || -> std::result::Result<(), String> {
-            let mut writer = ChannelWriter::new(tx);
-            lzma_rs::xz_decompress(&mut reader, &mut writer).map_err(|e| e.to_string())?;
-            writer.flush().map_err(|e| e.to_string())?;
-            Ok(())
-        });
-
-        let mut chan_reader = ChannelReader::new(rx);
-        let tar_res =
-            extract_tar_reader(&mut chan_reader, archive_path, target_dir, extract_prefix);
-        if tar_res.is_ok() {
-            // Drain trailing tar zero-blocks so the xz stream verifies its footer cleanly.
-            let _ = io::copy(&mut chan_reader, &mut io::sink());
-        }
-        drop(chan_reader);
-
-        let dec_res = dec_handle
-            .join()
-            .unwrap_or_else(|_| Err("xz decoder thread panicked".into()));
-
-        tar_res?;
-        dec_res.map_err(|msg| HayakuError::Extract {
-            archive: archive_path.display().to_string(),
-            message: format!("xz decompression failed: {msg}"),
-        })
-    })
+    let dec = lzma_rust2::XzReader::new_mem_limit(
+        BufReader::with_capacity(128 * 1024, f),
+        true,
+        LZMA_MEM_LIMIT_KB,
+    );
+    extract_tar_reader(dec, archive_path, target_dir, extract_prefix)
 }
 
 fn strip_single_file_comp_ext<'a>(logical_filename: &'a str, lower: &str) -> Option<&'a str> {
@@ -265,7 +160,7 @@ fn extract_single_compressed_file(
     let safe_name = validate_path_segment(out_name, "compressed output filename")?;
     let out_path = target_dir.join(safe_name);
     let f = File::open(archive_path).map_err(|e| HayakuError::io_path(archive_path, e))?;
-    let mut reader = BufReader::with_capacity(128 * 1024, f);
+    let reader = BufReader::with_capacity(128 * 1024, f);
     let out_file = File::create(&out_path).map_err(|e| HayakuError::io_path(&out_path, e))?;
     let mut writer = BufWriter::with_capacity(EXTRACT_WRITE_BUF, out_file);
 
@@ -273,12 +168,18 @@ fn extract_single_compressed_file(
         let mut dec = GzDecoder::new(reader);
         io::copy(&mut dec, &mut writer).map_err(|e| HayakuError::io_path(&out_path, e))?;
     } else if lower.ends_with(".xz") {
-        lzma_rs::xz_decompress(&mut reader, &mut writer).map_err(|e| HayakuError::Extract {
+        let mut dec = lzma_rust2::XzReader::new_mem_limit(reader, true, LZMA_MEM_LIMIT_KB);
+        io::copy(&mut dec, &mut writer).map_err(|e| HayakuError::Extract {
             archive: archive_path.display().to_string(),
             message: format!("xz decompression failed: {e}"),
         })?;
     } else if lower.ends_with(".lzma") {
-        lzma_rs::lzma_decompress(&mut reader, &mut writer).map_err(|e| HayakuError::Extract {
+        let mut dec = lzma_rust2::LzmaReader::new_mem_limit(reader, LZMA_MEM_LIMIT_KB, None)
+            .map_err(|e| HayakuError::Extract {
+                archive: archive_path.display().to_string(),
+                message: format!("lzma init failed: {e}"),
+            })?;
+        io::copy(&mut dec, &mut writer).map_err(|e| HayakuError::Extract {
             archive: archive_path.display().to_string(),
             message: format!("lzma decompression failed: {e}"),
         })?;

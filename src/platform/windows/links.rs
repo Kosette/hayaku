@@ -2,9 +2,7 @@ use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-};
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
 
 use crate::error::{HayakuError, Result};
 
@@ -48,7 +46,7 @@ pub fn is_link(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             meta.file_type().is_symlink()
-                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
         }
         Err(_) => false,
     }
@@ -62,7 +60,7 @@ pub fn remove_link(link: &Path) -> Result<()> {
     };
 
     let is_dir_entry = meta.is_dir()
-        || (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
+        || (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0) != 0
         || junction::exists(link).unwrap_or(false);
 
     if is_dir_entry {

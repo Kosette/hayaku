@@ -125,45 +125,70 @@ fn git_run(cwd: &Path, args: &[&str]) {
     );
 }
 
-/// Lightweight async HTTP/1.1 test server with full `HEAD` + `Range` (`206 Partial Content`) support.
+/// Lightweight async HTTP/1.1 test server with full `HEAD`, `302`, and `Range` (`206 Partial Content`) support.
 pub struct MockHttpServer {
     pub addr: SocketAddr,
     pub get_count: Arc<AtomicUsize>,
     pub range_count: Arc<AtomicUsize>,
+    pub redirect_hits: Arc<AtomicUsize>,
     pub last_cookies: Arc<Mutex<Vec<String>>>,
+    pub last_user_agents: Arc<Mutex<Vec<String>>>,
     _handle: tokio::task::JoinHandle<()>,
 }
 
 impl MockHttpServer {
     pub async fn start(files: HashMap<String, Vec<u8>>) -> Self {
-        Self::start_inner(files, false).await
+        Self::start_custom(files, HashMap::new(), false, false).await
     }
 
     /// Start a server that advertises `Accept-Ranges: bytes` on HEAD but ignores `Range` headers
     /// on GET and always replies `200 OK` with the full body (testing Range fallback).
     pub async fn start_ignoring_range(files: HashMap<String, Vec<u8>>) -> Self {
-        Self::start_inner(files, true).await
+        Self::start_custom(files, HashMap::new(), true, false).await
     }
 
-    async fn start_inner(files: HashMap<String, Vec<u8>>, ignore_range: bool) -> Self {
+    /// Start a server simulating multi-hop 302 redirects and `HEAD -> 405 Method Not Allowed`
+    /// (common on SourceForge, S3 signed URLs, and university mirrors).
+    pub async fn start_with_redirects_and_no_head(
+        files: HashMap<String, Vec<u8>>,
+        redirects: HashMap<String, String>,
+    ) -> Self {
+        Self::start_custom(files, redirects, false, true).await
+    }
+
+    async fn start_custom(
+        files: HashMap<String, Vec<u8>>,
+        redirects: HashMap<String, String>,
+        ignore_range: bool,
+        reject_head: bool,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let files = Arc::new(Mutex::new(files));
+        let redirects = Arc::new(redirects);
         let get_count = Arc::new(AtomicUsize::new(0));
         let range_count = Arc::new(AtomicUsize::new(0));
+        let redirect_hits = Arc::new(AtomicUsize::new(0));
         let last_cookies = Arc::new(Mutex::new(Vec::new()));
+        let last_user_agents = Arc::new(Mutex::new(Vec::new()));
 
         let files_c = Arc::clone(&files);
+        let redirects_c = Arc::clone(&redirects);
         let get_c = Arc::clone(&get_count);
         let range_c = Arc::clone(&range_count);
+        let redir_c = Arc::clone(&redirect_hits);
         let cookies_c = Arc::clone(&last_cookies);
+        let uas_c = Arc::clone(&last_user_agents);
 
         let handle = tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
                 let files_cc = Arc::clone(&files_c);
+                let redirects_cc = Arc::clone(&redirects_c);
                 let get_cc = Arc::clone(&get_c);
                 let range_cc = Arc::clone(&range_c);
+                let redir_cc = Arc::clone(&redir_c);
                 let cookies_cc = Arc::clone(&cookies_c);
+                let uas_cc = Arc::clone(&uas_c);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let Ok(n) = sock.read(&mut buf).await else {
@@ -191,8 +216,19 @@ impl MockHttpServer {
                                 range_hdr = Some(v.trim().to_string());
                             } else if k.eq_ignore_ascii_case("Cookie") {
                                 cookies_cc.lock().unwrap().push(v.trim().to_string());
+                            } else if k.eq_ignore_ascii_case("User-Agent") {
+                                uas_cc.lock().unwrap().push(v.trim().to_string());
                             }
                         }
+                    }
+
+                    if let Some(target) = redirects_cc.get(path) {
+                        redir_cc.fetch_add(1, Ordering::SeqCst);
+                        let hdr = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        return;
                     }
 
                     let body_opt = {
@@ -208,6 +244,12 @@ impl MockHttpServer {
                     };
 
                     if method == "HEAD" {
+                        if reject_head {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            return;
+                        }
                         let hdr = format!(
                             "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
@@ -252,7 +294,9 @@ impl MockHttpServer {
             addr,
             get_count,
             range_count,
+            redirect_hits,
             last_cookies,
+            last_user_agents,
             _handle: handle,
         }
     }
@@ -310,8 +354,10 @@ pub fn build_tar_xz(entries: &[(&str, &[u8], u32)]) -> (Vec<u8>, String) {
         }
         builder.finish().unwrap();
     }
-    let mut xz_bytes = Vec::new();
-    lzma_rs::xz_compress(&mut std::io::Cursor::new(&tar_bytes), &mut xz_bytes).unwrap();
+    let mut xz_writer =
+        lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(1)).unwrap();
+    xz_writer.write_all(&tar_bytes).unwrap();
+    let xz_bytes = xz_writer.finish().unwrap();
     let hash = sha256_hex(&xz_bytes);
     (xz_bytes, hash)
 }

@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
     HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
 };
 use winreg::RegKey;
@@ -204,14 +205,14 @@ pub fn broadcast_env_change() {
     let wide = to_wide_null(std::ffi::OsStr::new("Environment"));
     unsafe {
         let mut _result: usize = 0;
-        SendMessageTimeoutW(
+        let _ = SendMessageTimeoutW(
             HWND_BROADCAST,
             WM_SETTINGCHANGE,
-            0,
-            wide.as_ptr() as isize,
+            WPARAM(0),
+            LPARAM(wide.as_ptr() as isize),
             SMTO_ABORTIFHUNG,
             2000,
-            &mut _result,
+            Some(&mut _result),
         );
     }
 }
