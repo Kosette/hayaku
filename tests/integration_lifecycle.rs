@@ -1237,3 +1237,81 @@ async fn test_hold_unhold_reset_which_prefix_and_verbose() {
         "keep-me"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_multi_hop_redirect_head_405_range_probe_and_user_agent() {
+    let env = MockScoopEnv::new();
+
+    let payload = vec![b'M'; 64 * 1024];
+    let (zip_bytes, zip_hash) = build_zip(&[("payload.bin", &payload, 0o644)]);
+
+    let mut files = HashMap::new();
+    files.insert("/cdn/final.zip".to_string(), zip_bytes);
+
+    let mut redirects = HashMap::new();
+    redirects.insert("/hop1.zip".to_string(), "/hop2.zip".to_string());
+    redirects.insert("/hop2.zip".to_string(), "/hop3.zip".to_string());
+    redirects.insert("/hop3.zip".to_string(), "/cdn/final.zip".to_string());
+
+    let server = MockHttpServer::start_with_redirects_and_no_head(files, redirects).await;
+
+    env.write_manifest(
+        "main",
+        "mirror-pkg",
+        &format!(
+            r#"{{"version":"1.0.0","url":"{}","hash":"sha256:{zip_hash}"}}"#,
+            server.url("/hop1.zip")
+        ),
+    );
+
+    let out = env.run_hk_with_env(
+        &["install", "mirror-pkg", "--chunks", "4"],
+        &[("HAYAKU_RANGE_THRESHOLD", "100")],
+    );
+    assert!(
+        out.status.success(),
+        "multi-hop redirect + HEAD 405 install failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Verify Scoop-compatible User-Agent was sent
+    let uas = server.last_user_agents.lock().unwrap().clone();
+    assert!(
+        !uas.is_empty() && uas.iter().all(|u| u.starts_with("Scoop/1.0")),
+        "expected Scoop/1.0 User-Agent on all requests, got: {uas:?}"
+    );
+
+    // Verify Range: bytes=0-0 probe + 4 parallel slices ran (5 total range requests)
+    // AND redirect chain was only traversed during probing (3 hops for HEAD + 3 hops for GET 0-0 = 6),
+    // NOT repeated for every parallel slice (would be 6 + 4*3 = 18)!
+    assert_eq!(server.range_count.load(Ordering::SeqCst), 5);
+    assert_eq!(server.redirect_hits.load(Ordering::SeqCst), 6);
+    assert_eq!(
+        fs::read(env.root.join("apps/mirror-pkg/current/payload.bin")).unwrap(),
+        payload
+    );
+
+    // Verify HAYAKU_USER_AGENT override works
+    let out_ua = env.run_hk_with_env(
+        &[
+            "install",
+            "--force",
+            "--no-cache",
+            "mirror-pkg",
+            "--chunks",
+            "1",
+        ],
+        &[("HAYAKU_USER_AGENT", "CustomMirrorAgent/2.0")],
+    );
+    assert!(out_ua.status.success());
+    assert!(
+        server
+            .last_user_agents
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| u == "CustomMirrorAgent/2.0"),
+        "expected HAYAKU_USER_AGENT override to be sent"
+    );
+}

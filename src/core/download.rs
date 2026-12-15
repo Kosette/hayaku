@@ -110,13 +110,29 @@ pub fn cache_file_path(paths: &ScoopPaths, app: &str, version: &str, raw_url: &s
     paths.cache.join(format!("{app}#{version}#{url_part}"))
 }
 
-/// Build a pooled HTTP/2-capable reqwest client respecting optional Scoop proxy config.
+/// Scoop-compatible default User-Agent so mirrors/SourceForge/WAFs serve direct binary downloads
+/// instead of HTML interstitials or 403 blocks.
+const DEFAULT_USER_AGENT: &str =
+    "Scoop/1.0 (+http://scoop.sh/) PowerShell/7.4 (Windows NT 10.0; Win64; x64; Desktop)";
+
+/// Build a pooled HTTP/2-capable reqwest client respecting system proxy, optional Scoop proxy
+/// config, multi-hop mirror redirects, and Scoop-compatible User-Agent.
 pub fn build_http_client(paths: &ScoopPaths) -> Result<reqwest::Client> {
+    let ua = std::env::var("HAYAKU_USER_AGENT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            paths
+                .config
+                .user_agent
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_USER_AGENT.to_string());
+
     let mut builder = reqwest::Client::builder()
-        .user_agent(format!(
-            "hayaku/{} (Scoop-compatible)",
-            env!("CARGO_PKG_VERSION")
-        ))
+        .user_agent(ua)
+        .redirect(reqwest::redirect::Policy::limited(15))
         .pool_max_idle_per_host(16)
         .tcp_nodelay(true)
         .connect_timeout(std::time::Duration::from_secs(20));
@@ -246,19 +262,28 @@ pub async fn download_item(
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(DEFAULT_RANGE_THRESHOLD);
 
-    // Probe server for multi-connection ranged download support when chunks > 1
-    let range_info = if ctx.opts.chunks > 1 {
+    // Probe server for multi-connection ranged download support when chunks > 1.
+    // Captures the post-redirect `final_url` so parallel slices hit the same mirror consistently.
+    let range_probe = if ctx.opts.chunks > 1 {
         probe_range_support(ctx.client, &item.fetch_url, item.cookie.as_deref()).await
     } else {
         None
     };
 
-    let result = match range_info {
-        Some(total_len) if total_len >= range_threshold => {
-            match download_parallel_ranged(ctx, app, item, &tmp_path, total_len).await {
+    let result = match range_probe {
+        Some(probe) if probe.total_len >= range_threshold => {
+            ui::verbose(&format!(
+                "parallel range download: {} ({} bytes, {} chunks)",
+                probe.final_url, probe.total_len, ctx.opts.chunks
+            ));
+            match download_parallel_ranged(ctx, app, item, &probe, &tmp_path).await {
                 Ok(true) => Ok(()),
                 Ok(false) => {
-                    // Server ignored Range header (replied 200 OK); fall back to single-pass streaming
+                    // Server rejected/ignored Range slices; cleanly fall back to single-pass streaming
+                    ui::verbose(&format!(
+                        "range slices rejected/ignored, falling back to single-stream: {}",
+                        item.fetch_url
+                    ));
                     let _ = tokio::fs::remove_file(&tmp_path).await;
                     download_single_pass_streaming(ctx, app, item, &tmp_path).await
                 }
@@ -287,32 +312,92 @@ pub async fn download_item(
     }
 }
 
+struct RangeProbe {
+    final_url: String,
+    total_len: u64,
+}
+
+/// Probe whether `url` supports byte-range requests and capture its post-redirect final URL.
+/// 1. Tries `HEAD` first (cheapest).
+/// 2. Falls back to `GET` with `Range: bytes=0-0` for mirrors/CDNs (e.g. SourceForge, S3, GitHub
+///    signed URLs) that return 405/403 or omit `Accept-Ranges` on `HEAD`.
 async fn probe_range_support(
     client: &reqwest::Client,
     url: &str,
     cookie: Option<&str>,
-) -> Option<u64> {
-    let mut req = client.head(url);
+) -> Option<RangeProbe> {
+    // 1. Try HEAD probe
+    let mut head_req = client.head(url);
     if let Some(c) = cookie {
-        req = req.header(COOKIE, c);
+        head_req = head_req.header(COOKIE, c);
     }
-    let resp = req.send().await.ok()?;
-    if !resp.status().is_success() {
+    if let Ok(resp) = head_req.send().await
+        && resp.status().is_success()
+    {
+        let accepts_bytes = resp
+            .headers()
+            .get(ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.eq_ignore_ascii_case("bytes"))
+            .unwrap_or(false);
+        if accepts_bytes
+            && let Some(total_len) = resp
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+            && total_len > 0
+        {
+            return Some(RangeProbe {
+                final_url: resp.url().to_string(),
+                total_len,
+            });
+        }
+    }
+
+    // 2. Fallback: lightweight `GET` with `Range: bytes=0-0` (handles 405/403 HEAD hosts)
+    let mut range_req = client.get(url).header(RANGE, "bytes=0-0");
+    if let Some(c) = cookie {
+        range_req = range_req.header(COOKIE, c);
+    }
+    let resp = range_req.send().await.ok()?;
+    if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         return None;
     }
-    let accepts_bytes = resp
+    let total_len = resp
         .headers()
-        .get(ACCEPT_RANGES)
+        .get(reqwest::header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.eq_ignore_ascii_case("bytes"))
-        .unwrap_or(false);
-    if !accepts_bytes {
+        .and_then(parse_content_range_total)?;
+    if total_len == 0 {
         return None;
     }
-    resp.headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
+    Some(RangeProbe {
+        final_url: resp.url().to_string(),
+        total_len,
+    })
+}
+
+/// Parse total entity length from an HTTP `Content-Range` header (e.g. `bytes 0-0/123456`).
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    let (_, total_part) = header.trim().rsplit_once('/')?;
+    let total_str = total_part.trim();
+    if total_str == "*" {
+        return None;
+    }
+    total_str.parse::<u64>().ok()
+}
+
+fn same_host(a: &str, b: &str) -> bool {
+    let Ok(ua) = url::Url::parse(a) else {
+        return false;
+    };
+    let Ok(ub) = url::Url::parse(b) else {
+        return false;
+    };
+    ua.host_str().is_some()
+        && ua.host_str() == ub.host_str()
+        && ua.port_or_known_default() == ub.port_or_known_default()
 }
 
 /// Single-connection streaming download with **single-pass inline hashing**:
@@ -410,16 +495,23 @@ async fn download_single_pass_streaming(
 }
 
 /// Parallel multi-connection HTTP Range download (built-in aria2-like acceleration).
-/// Returns `Ok(true)` on success, or `Ok(false)` when the server ignores `Range` and replies `200 OK`
+/// Returns `Ok(true)` on success, or `Ok(false)` when the server ignores/rejects `Range`
 /// so the caller can cleanly fall back to single-connection streaming.
 async fn download_parallel_ranged(
     ctx: &DownloadContext<'_>,
     app: &str,
     item: &DownloadItem,
+    probe: &RangeProbe,
     dest: &Path,
-    total_len: u64,
 ) -> Result<bool> {
-    let url = &item.fetch_url;
+    let url = &probe.final_url;
+    let total_len = probe.total_len;
+    // Only forward origin Cookie header to the post-redirect URL if it stayed on the same host
+    let slice_cookie = item
+        .cookie
+        .as_ref()
+        .filter(|_| same_host(&item.fetch_url, url))
+        .cloned();
     let chunk_count = ctx.opts.chunks.clamp(2, 16) as u64;
     let chunk_size = total_len.div_ceil(chunk_count);
 
@@ -459,7 +551,7 @@ async fn download_parallel_ranged(
         let task = RangeSliceTask {
             client: ctx.client.clone(),
             url: url.to_string(),
-            cookie: item.cookie.clone(),
+            cookie: slice_cookie.clone(),
             file: Arc::clone(&shared_file),
             start,
             end,
@@ -478,7 +570,7 @@ async fn download_parallel_ranged(
     for h in handles {
         match h.await {
             Ok(RangeSliceResult::Ok) => {}
-            Ok(RangeSliceResult::NotPartial) => {
+            Ok(RangeSliceResult::FallbackSingle) => {
                 fallback_single = true;
                 local_cancel.cancel();
             }
@@ -523,7 +615,7 @@ async fn download_parallel_ranged(
 
 enum RangeSliceResult {
     Ok,
-    NotPartial,
+    FallbackSingle,
     Err(HayakuError),
 }
 
@@ -539,53 +631,103 @@ struct RangeSliceTask {
 }
 
 async fn download_range_slice(task: RangeSliceTask) -> RangeSliceResult {
-    let range_hdr = format!("bytes={}-{}", task.start, task.end);
-    let mut req = task.client.get(&task.url).header(RANGE, range_hdr);
-    if let Some(ref c) = task.cookie {
-        req = req.header(COOKIE, c);
-    }
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(e) => {
+    const MAX_ATTEMPTS: usize = 3;
+    let mut last_err = None;
+
+    for attempt in 0..MAX_ATTEMPTS {
+        if task.cancel.is_cancelled() {
+            return RangeSliceResult::Err(HayakuError::Cancelled);
+        }
+        if attempt > 0 {
+            let delay = std::time::Duration::from_millis(if attempt == 1 { 300 } else { 800 });
+            tokio::select! {
+                _ = task.cancel.cancelled() => return RangeSliceResult::Err(HayakuError::Cancelled),
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+
+        let range_hdr = format!("bytes={}-{}", task.start, task.end);
+        let mut req = task.client.get(&task.url).header(RANGE, range_hdr);
+        if let Some(ref c) = task.cookie {
+            req = req.header(COOKIE, c);
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = Some(HayakuError::Download {
+                    url: task.url.clone(),
+                    message: e.to_string(),
+                });
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        // Server ignored Range or mirror forbids concurrent range slices -> single-stream fallback
+        if matches!(
+            status,
+            reqwest::StatusCode::OK
+                | reqwest::StatusCode::FORBIDDEN
+                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                | reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+        ) {
+            return RangeSliceResult::FallbackSingle;
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            last_err = Some(HayakuError::Download {
+                url: task.url.clone(),
+                message: format!("HTTP {status} on range request"),
+            });
+            continue;
+        }
+        if status != reqwest::StatusCode::PARTIAL_CONTENT {
             return RangeSliceResult::Err(HayakuError::Download {
                 url: task.url,
-                message: e.to_string(),
+                message: format!("HTTP {status} on range request"),
             });
         }
-    };
 
-    if resp.status() == reqwest::StatusCode::OK {
-        return RangeSliceResult::NotPartial;
-    }
-    if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-        return RangeSliceResult::Err(HayakuError::Download {
-            url: task.url,
-            message: format!("HTTP {} on range request", resp.status()),
-        });
+        match stream_range_response(&task, resp).await {
+            Ok(()) => return RangeSliceResult::Ok,
+            Err(HayakuError::Cancelled) => return RangeSliceResult::Err(HayakuError::Cancelled),
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        }
     }
 
+    // If rate-limited (429) on parallel connections after retries, fall back to single-stream
+    if let Some(ref e) = last_err
+        && e.to_string().contains("429")
+    {
+        return RangeSliceResult::FallbackSingle;
+    }
+
+    RangeSliceResult::Err(last_err.unwrap_or_else(|| HayakuError::Download {
+        url: task.url,
+        message: "range slice failed".into(),
+    }))
+}
+
+async fn stream_range_response(task: &RangeSliceTask, resp: reqwest::Response) -> Result<()> {
     let expected_end = task.end + 1;
     let mut offset = task.start;
     let mut buf_start = task.start;
     let mut write_buf: Vec<u8> = Vec::with_capacity(RANGE_WRITE_BUF_SIZE);
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = tokio::select! {
-        _ = task.cancel.cancelled() => return RangeSliceResult::Err(HayakuError::Cancelled),
+        _ = task.cancel.cancelled() => return Err(HayakuError::Cancelled),
         item = stream.next() => item,
     } {
-        let bytes = match chunk_res {
-            Ok(b) => b,
-            Err(e) => {
-                return RangeSliceResult::Err(HayakuError::Download {
-                    url: task.url,
-                    message: e.to_string(),
-                });
-            }
-        };
+        let bytes = chunk_res.map_err(|e| HayakuError::Download {
+            url: task.url.clone(),
+            message: e.to_string(),
+        })?;
         let len = bytes.len() as u64;
         if offset.saturating_add(len) > expected_end {
-            return RangeSliceResult::Err(HayakuError::Download {
-                url: task.url,
+            return Err(HayakuError::Download {
+                url: task.url.clone(),
                 message: "server returned more bytes than requested range".into(),
             });
         }
@@ -598,15 +740,11 @@ async fn download_range_slice(task: RangeSliceTask) -> RangeSliceResult {
                 std::mem::replace(&mut write_buf, Vec::with_capacity(RANGE_WRITE_BUF_SIZE));
             let file_clone = Arc::clone(&task.file);
             let write_offset = buf_start;
-            let write_res = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 write_all_at(&file_clone, &flush_data, write_offset)
             })
             .await
-            .map_err(|e| HayakuError::Other(e.to_string()))
-            .and_then(|r| r);
-            if let Err(e) = write_res {
-                return RangeSliceResult::Err(e);
-            }
+            .map_err(|e| HayakuError::Other(e.to_string()))??;
             buf_start = offset;
         }
     }
@@ -614,29 +752,22 @@ async fn download_range_slice(task: RangeSliceTask) -> RangeSliceResult {
     if !write_buf.is_empty() {
         let file_clone = Arc::clone(&task.file);
         let write_offset = buf_start;
-        let write_res = tokio::task::spawn_blocking(move || {
-            write_all_at(&file_clone, &write_buf, write_offset)
-        })
-        .await
-        .map_err(|e| HayakuError::Other(e.to_string()))
-        .and_then(|r| r);
-        if let Err(e) = write_res {
-            return RangeSliceResult::Err(e);
-        }
+        tokio::task::spawn_blocking(move || write_all_at(&file_clone, &write_buf, write_offset))
+            .await
+            .map_err(|e| HayakuError::Other(e.to_string()))??;
     }
 
     if offset != expected_end {
-        return RangeSliceResult::Err(HayakuError::Download {
-            url: task.url,
+        return Err(HayakuError::Download {
+            url: task.url.clone(),
             message: format!(
-                "truncated range response: received {} of {} bytes",
-                offset - task.start,
-                expected_end - task.start
+                "incomplete range response: expected {} bytes, got {}",
+                expected_end - task.start,
+                offset - task.start
             ),
         });
     }
-
-    RangeSliceResult::Ok
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -730,5 +861,23 @@ mod tests {
             err.to_string().contains("unsupported hash algorithm"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_content_range_and_same_host_helpers() {
+        assert_eq!(parse_content_range_total("bytes 0-0/123456"), Some(123456));
+        assert_eq!(parse_content_range_total("bytes 0-99/100"), Some(100));
+        assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
+        assert_eq!(parse_content_range_total("invalid"), None);
+
+        assert!(same_host(
+            "https://example.com/a/b.zip",
+            "https://example.com/cdn/b.zip"
+        ));
+        assert!(!same_host(
+            "https://github.com/org/repo/releases/download/v1/a.zip",
+            "https://objects.githubusercontent.com/signed/a.zip"
+        ));
+        assert!(DEFAULT_USER_AGENT.starts_with("Scoop/1.0"));
     }
 }

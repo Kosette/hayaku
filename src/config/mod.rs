@@ -17,6 +17,7 @@ pub struct ScoopConfig {
     pub scoop_branch: Option<String>,
     pub scoop_repo: Option<String>,
     pub proxy: Option<String>,
+    pub user_agent: Option<String>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
