@@ -121,7 +121,7 @@ fn test_cat_and_info() {
     assert_eq!(info["license"], "MIT");
     assert_eq!(info["binaries"][0], "demo");
     assert_eq!(info["notes"][0], "Welcome to demo 1.2.3!");
-    let expected_dir = env.root.join("apps/demo/current");
+    let expected_dir = env.root.join("apps").join("demo").join("current");
     assert_eq!(
         info["notes"][1],
         format!(
@@ -169,7 +169,7 @@ fn test_list_and_status_with_held_and_outdated() {
             format!(r#"{{"bucket":"main","architecture":"64bit","hold":{held}}}"#),
         )
         .unwrap();
-        std::os::unix::fs::symlink(&vdir, env.root.join("apps").join(name).join("current"))
+        hayaku::platform::create_dir_link(&env.root.join("apps").join(name).join("current"), &vdir)
             .unwrap();
     }
 

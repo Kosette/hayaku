@@ -1,3 +1,5 @@
+#![cfg(not(windows))]
+
 mod common;
 
 use common::{MockHttpServer, MockScoopEnv, build_gz, build_tar_gz, build_zip};
@@ -1063,5 +1065,175 @@ async fn test_streaming_tar_xz_cleanup_and_cache_commands() {
     assert!(
         broken_app.join("1.0.0/keep.txt").is_file(),
         "cleanup must never delete version dir when active version cannot be verified"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_hold_unhold_reset_which_prefix_and_verbose() {
+    let env = MockScoopEnv::new();
+
+    let (zip_v1, hash_v1) = build_zip(&[
+        ("bin/tool.sh", b"#!/bin/sh\necho tool-v1\n", 0o755),
+        ("bin/only_v1.sh", b"#!/bin/sh\necho only-v1\n", 0o755),
+        ("data/state.txt", b"v1-default", 0o644),
+    ]);
+    let (zip_v2, hash_v2) = build_zip(&[
+        ("bin/tool.sh", b"#!/bin/sh\necho tool-v2\n", 0o755),
+        ("bin/only_v2.sh", b"#!/bin/sh\necho only-v2\n", 0o755),
+        ("data/state.txt", b"v2-default", 0o644),
+    ]);
+
+    let mut files = HashMap::new();
+    files.insert("/tool-1.0.0.zip".to_string(), zip_v1);
+    files.insert("/tool-2.0.0.zip".to_string(), zip_v2);
+    let server = MockHttpServer::start(files).await;
+
+    let m_v1 = format!(
+        r#"{{
+  "version": "1.0.0",
+  "url": "{url}",
+  "hash": "sha256:{hash_v1}",
+  "bin": ["bin/tool.sh", "bin/only_v1.sh"],
+  "env_set": {{ "TOOL_VER": "1", "V1_ONLY": "yes" }},
+  "persist": "data"
+}}"#,
+        url = server.url("/tool-1.0.0.zip")
+    );
+    let m_v2 = format!(
+        r#"{{
+  "version": "2.0.0",
+  "url": "{url}",
+  "hash": "sha256:{hash_v2}",
+  "bin": ["bin/tool.sh", "bin/only_v2.sh"],
+  "env_set": {{ "TOOL_VER": "2", "V2_ONLY": "yes" }},
+  "persist": "data"
+}}"#,
+        url = server.url("/tool-2.0.0.zip")
+    );
+    env.write_manifest("main", "mytool", &m_v1);
+
+    // 1. Install v1 with global `-v` verbose mode
+    let out = env.run_hk(&["-v", "install", "mytool"]);
+    assert!(
+        out.status.success(),
+        "install failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("[verbose] scoop_root="), "got: {stderr}");
+    assert!(stderr.contains("[verbose] downloading "), "got: {stderr}");
+    assert!(stderr.contains("[verbose] extract "), "got: {stderr}");
+
+    // Verify `hk info mytool -v` still works with global `-v` flag
+    let info_v = env.run_hk(&["info", "mytool", "-v"]);
+    assert!(info_v.status.success());
+    assert!(String::from_utf8_lossy(&info_v.stdout).contains("URL[0]"));
+
+    // 2. `hk prefix` & `hk which`
+    let pref = env.run_hk(&["prefix", "mytool"]);
+    assert!(pref.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&pref.stdout).trim(),
+        env.root.join("apps/mytool/current").display().to_string()
+    );
+    assert!(!env.run_hk(&["prefix", "nonexistent"]).status.success());
+    assert!(!env.run_hk(&["prefix", "../../etc"]).status.success());
+
+    let which = env.run_hk(&["which", "tool"]);
+    assert!(which.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&which.stdout).trim(),
+        env.root
+            .join("apps/mytool/current/bin/tool.sh")
+            .display()
+            .to_string()
+    );
+    assert!(
+        !env.run_hk(&["which", "definitely_not_a_real_cmd_xyz"])
+            .status
+            .success()
+    );
+
+    // Write user persisted data
+    fs::write(
+        env.root.join("apps/mytool/current/data/state.txt"),
+        "keep-me",
+    )
+    .unwrap();
+
+    // 3. `hk hold` blocks update and preserves custom fields in `install.json`
+    let hold_out = env.run_hk(&["hold", "mytool"]);
+    assert!(hold_out.status.success());
+    // Idempotent second hold
+    let hold_again = env.run_hk(&["hold", "mytool"]);
+    assert!(hold_again.status.success());
+    assert!(String::from_utf8_lossy(&hold_again.stdout).contains("already held"));
+
+    env.write_manifest("main", "mytool", &m_v2);
+    let upd_held = env.run_hk(&["update", "mytool", "--no-buckets"]);
+    assert!(upd_held.status.success());
+    assert!(String::from_utf8_lossy(&upd_held.stdout).contains("Skipping held package"));
+    assert!(!env.root.join("apps/mytool/2.0.0").exists());
+
+    // 4. `hk unhold` re-enables update -> installs 2.0.0 alongside 1.0.0
+    let unhold_out = env.run_hk(&["unhold", "mytool"]);
+    assert!(unhold_out.status.success());
+    let upd = env.run_hk(&["update", "mytool", "--no-buckets"]);
+    assert!(
+        upd.status.success(),
+        "update failed: {}",
+        String::from_utf8_lossy(&upd.stderr)
+    );
+    assert!(env.root.join("apps/mytool/1.0.0").is_dir());
+    assert!(env.root.join("apps/mytool/2.0.0").is_dir());
+    assert!(env.root.join("shims/only_v2").is_file());
+    assert!(!env.root.join("shims/only_v1").exists());
+
+    // 5. `hk reset` validation: nonexistent or traversal version must fail WITHOUT breaking active v2
+    assert!(!env.run_hk(&["reset", "mytool@9.9.9"]).status.success());
+    assert!(!env.run_hk(&["reset", "mytool@../escape"]).status.success());
+    assert!(!env.run_hk(&["reset", "mytool@current"]).status.success());
+    let out_v2 = Command::new(env.root.join("shims/tool")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out_v2.stdout).trim(), "tool-v2");
+
+    // 6. `hk reset mytool@1.0.0` switches back cleanly, swaps shims & env, and preserves persist data!
+    let reset_v1 = env.run_hk(&["reset", "mytool@1.0.0"]);
+    assert!(
+        reset_v1.status.success(),
+        "reset to 1.0.0 failed: {}",
+        String::from_utf8_lossy(&reset_v1.stderr)
+    );
+    let out_v1 = Command::new(env.root.join("shims/tool")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out_v1.stdout).trim(), "tool-v1");
+    assert!(env.root.join("shims/only_v1").is_file());
+    assert!(!env.root.join("shims/only_v2").exists());
+    assert_eq!(
+        fs::read_to_string(env.root.join("apps/mytool/current/data/state.txt")).unwrap(),
+        "keep-me"
+    );
+    let sim_env: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(env.root.join(".sim_env.json")).unwrap()).unwrap();
+    assert_eq!(sim_env["vars"]["TOOL_VER"], "1");
+    assert_eq!(sim_env["vars"]["V1_ONLY"], "yes");
+    assert!(sim_env["vars"].get("V2_ONLY").is_none());
+
+    // 7. `hk reset mytool` repairs a missing/broken `current` link (restoring latest installed dir 2.0.0)
+    fs::remove_file(env.root.join("apps/mytool/current")).unwrap();
+    assert!(!env.run_hk(&["prefix", "mytool"]).status.success());
+    let repair = env.run_hk(&["reset", "mytool"]);
+    assert!(
+        repair.status.success(),
+        "repair reset failed: {}",
+        String::from_utf8_lossy(&repair.stderr)
+    );
+    let repaired_out = Command::new(env.root.join("shims/tool")).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&repaired_out.stdout).trim(),
+        "tool-v2"
+    );
+    assert_eq!(
+        fs::read_to_string(env.root.join("apps/mytool/current/data/state.txt")).unwrap(),
+        "keep-me"
     );
 }
