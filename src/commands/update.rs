@@ -188,13 +188,14 @@ async fn update_all_buckets_concurrent(
 
     let mp = Arc::new(ui::create_multi_progress(quiet));
     let concurrency = paths.max_jobs.min(buckets.len().max(1));
+    let hdd_mode = paths.hdd_mode;
 
     let outcomes: Vec<BucketSyncOutcome> = stream::iter(buckets)
         .map(|name| {
             let bdir = paths.bucket_dir(&name);
             let mp_c = Arc::clone(&mp);
             let cancel_c = cancel.clone();
-            async move { sync_single_bucket(name, bdir, mp_c, cancel_c).await }
+            async move { sync_single_bucket(name, bdir, mp_c, hdd_mode, cancel_c).await }
         })
         .buffer_unordered(concurrency)
         .collect()
@@ -204,12 +205,7 @@ async fn update_all_buckets_concurrent(
         return Err(HayakuError::Cancelled);
     }
 
-    // Incrementally rebuild the zero-copy binary index cache off the Tokio runtime
-    let paths_c = paths.clone();
-    tokio::task::spawn_blocking(move || refresh_index(&paths_c))
-        .await
-        .ok();
-
+    // Print per-bucket pull results immediately so the user sees progress before indexing
     let mut had_error = false;
     for outcome in &outcomes {
         if let Some(ref err) = outcome.err {
@@ -235,6 +231,13 @@ async fn update_all_buckets_concurrent(
         }
     }
 
+    // Incrementally update the zero-copy binary index cache off the Tokio runtime
+    // with an explicit spinner so cold-cache builds never look stalled.
+    let idx_sp = ui::make_spinner(&mp, "index", "updating search index...");
+    let paths_c = paths.clone();
+    let _ = tokio::task::spawn_blocking(move || refresh_index(&paths_c)).await;
+    idx_sp.finish_and_clear();
+
     if !quiet && !had_error {
         println!("{}", ui::style_green("Buckets updated successfully!"));
     }
@@ -246,6 +249,7 @@ async fn sync_single_bucket(
     name: String,
     bdir: std::path::PathBuf,
     mp: Arc<MultiProgress>,
+    hdd_mode: bool,
     cancel: CancellationToken,
 ) -> BucketSyncOutcome {
     if !bdir.join(".git").exists() {
@@ -259,9 +263,13 @@ async fn sync_single_bucket(
     let sp = ui::make_spinner(&mp, &name, "fetching...");
     let old_head = read_git_head_quick(&bdir);
 
-    let fut = Command::new("git")
-        .arg("-C")
-        .arg(&bdir)
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(&bdir);
+    if hdd_mode {
+        // Avoid triggering heavy background/foreground `git gc` repack storms on HDDs during update
+        cmd.args(["-c", "gc.auto=0"]);
+    }
+    let fut = cmd
         .args(["pull", "--ff-only", "--quiet"])
         .stdin(std::process::Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")

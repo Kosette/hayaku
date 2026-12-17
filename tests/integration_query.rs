@@ -191,3 +191,110 @@ fn test_list_and_status_with_held_and_outdated() {
     assert_eq!(arr[1]["name"], "beta");
     assert_eq!(arr[1]["held"], true);
 }
+
+#[test]
+fn test_git_diff_incremental_index_update_and_local_fallback() {
+    let env = MockScoopEnv::new();
+
+    // 1. Seed a real Git remote bucket with 3 manifests and clone via `hk bucket add`
+    let remote = env.create_git_remote_bucket(
+        "custom",
+        &[
+            (
+                "alpha",
+                r#"{"version":"1.0.0","description":"Old alpha","bin":"alpha1.exe"}"#,
+            ),
+            (
+                "beta",
+                r#"{"version":"2.0.0","description":"Stable beta","bin":"beta.exe"}"#,
+            ),
+            (
+                "gamma",
+                r#"{"version":"3.0.0","description":"Will be deleted","bin":"gamma.exe"}"#,
+            ),
+        ],
+    );
+    let add = env.run_hk(&["bucket", "add", "custom", remote.to_str().unwrap()]);
+    assert!(
+        add.status.success(),
+        "bucket add failed: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+
+    // Warm the binary index cache
+    let warm = env.run_hk(&["search", "--json"]);
+    assert!(warm.status.success());
+    let warm_hits: serde_json::Value = serde_json::from_slice(&warm.stdout).unwrap();
+    assert_eq!(warm_hits.as_array().unwrap().len(), 3);
+
+    // 2. Commit a remote update that modifies `alpha`, adds `delta`, and deletes `gamma`
+    fs::write(
+        remote.join("bucket").join("alpha.json"),
+        r#"{"version":"1.5.0","description":"Updated alpha","bin":"alpha2.exe"}"#,
+    )
+    .unwrap();
+    fs::write(
+        remote.join("bucket").join("delta.json"),
+        r#"{"version":"4.0.0","description":"Brand new delta","bin":"delta.exe"}"#,
+    )
+    .unwrap();
+    fs::remove_file(remote.join("bucket").join("gamma.json")).unwrap();
+    for args in [
+        &["add", "-A"][..],
+        &["commit", "-m", "update alpha, add delta, remove gamma"][..],
+    ] {
+        let out = std::process::Command::new("git")
+            .current_dir(&remote)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+
+    // 3. Run `hk -v --hdd update` and verify git-diff incremental patching ran (NOT full scan)
+    let upd = env.run_hk(&["-v", "--hdd", "update"]);
+    assert!(
+        upd.status.success(),
+        "update failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&upd.stdout),
+        String::from_utf8_lossy(&upd.stderr)
+    );
+    let upd_stderr = String::from_utf8_lossy(&upd.stderr);
+    assert!(
+        upd_stderr.contains(
+            "index bucket 'custom': git-diff incremental (2 added/modified, 1 deleted, 3 total)"
+        ),
+        "expected git-diff incremental log, got: {upd_stderr}"
+    );
+
+    // Verify search reflects updated `alpha`, preserved `beta`, added `delta`, removed `gamma`
+    let after = env.run_hk(&["search", "--json"]);
+    assert!(after.status.success());
+    let hits: serde_json::Value = serde_json::from_slice(&after.stdout).unwrap();
+    let arr = hits.as_array().unwrap();
+    assert_eq!(arr.len(), 3);
+    assert_eq!(arr[0]["name"], "alpha");
+    assert_eq!(arr[0]["version"], "1.5.0");
+    assert_eq!(arr[1]["name"], "beta");
+    assert_eq!(arr[1]["version"], "2.0.0");
+    assert_eq!(arr[2]["name"], "delta");
+    assert_eq!(arr[2]["version"], "4.0.0");
+
+    // 4. Uncommitted local manifest addition (HEAD unchanged, dir_mtime changed) must fall back to full scan
+    // Sleep 20ms to guarantee filesystem mtime ticks on coarse clocks before adding local file
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(
+        env.root
+            .join("buckets")
+            .join("custom")
+            .join("bucket")
+            .join("localonly.json"),
+        r#"{"version":"0.1.0","description":"Uncommitted local manifest"}"#,
+    )
+    .unwrap();
+    let local_search = env.run_hk(&["-v", "search", "localonly", "--json"]);
+    assert!(local_search.status.success());
+    let local_hits: serde_json::Value = serde_json::from_slice(&local_search.stdout).unwrap();
+    assert_eq!(local_hits.as_array().unwrap().len(), 1);
+    assert_eq!(local_hits[0]["name"], "localonly");
+}

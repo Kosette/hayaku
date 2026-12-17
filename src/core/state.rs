@@ -76,10 +76,17 @@ pub fn list_installed_apps(paths: &ScoopPaths) -> Vec<InstalledApp> {
         }
     }
 
-    let mut apps: Vec<InstalledApp> = entries
-        .into_par_iter()
-        .filter_map(|(name, app_dir, global)| inspect_app_dir(&name, &app_dir, global))
-        .collect();
+    let mut apps: Vec<InstalledApp> = if crate::core::fs_ops::is_hdd_mode() {
+        entries
+            .into_iter()
+            .filter_map(|(name, app_dir, global)| inspect_app_dir(&name, &app_dir, global))
+            .collect()
+    } else {
+        entries
+            .into_par_iter()
+            .filter_map(|(name, app_dir, global)| inspect_app_dir(&name, &app_dir, global))
+            .collect()
+    };
 
     apps.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.global.cmp(&b.global)));
     apps

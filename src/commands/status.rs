@@ -54,10 +54,17 @@ pub fn compute_status(paths: &ScoopPaths) -> Vec<AppStatusEntry> {
         }
     }
 
-    let mut entries: Vec<AppStatusEntry> = installed
-        .par_iter()
-        .map(|app| check_single_app(app, &installed_names, &by_bucket, &any_bucket))
-        .collect();
+    let mut entries: Vec<AppStatusEntry> = if crate::core::fs_ops::is_hdd_mode() {
+        installed
+            .iter()
+            .map(|app| check_single_app(app, &installed_names, &by_bucket, &any_bucket))
+            .collect()
+    } else {
+        installed
+            .par_iter()
+            .map(|app| check_single_app(app, &installed_names, &by_bucket, &any_bucket))
+            .collect()
+    };
 
     entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     entries
