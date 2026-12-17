@@ -1,6 +1,6 @@
 [package]
 name = "hayaku"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
 description = "Blazing-fast, non-blocking pure-Rust native replacement for Scoop"
 license = "MIT"
