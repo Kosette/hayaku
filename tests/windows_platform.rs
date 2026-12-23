@@ -377,3 +377,82 @@ async fn test_windows_cli_end_to_end_lifecycle() {
         "user-kept"
     );
 }
+
+/// Verify built-in Scoop PowerShell archive/utility helpers (`Expand-ZipArchive`,
+/// `strip_ext`, `url_filename`, `-LiteralPath` with `$PLUGINSDIR`, benign missing
+/// `Remove-Item`) and the `CommandNotFoundException` post-script failure guard.
+#[tokio::test]
+async fn test_windows_powershell_archive_helpers_and_command_not_found_guard() {
+    let tmp = TempDir::new().unwrap();
+    let app_dir = tmp.path().join("app");
+    let plugins_dir = app_dir.join("$PLUGINSDIR");
+    fs::create_dir_all(&plugins_dir).unwrap();
+
+    let (zip_bytes, _) = build_zip(&[
+        ("inner/hello.txt", b"hello-from-nested-zip", 0o644),
+        ("other/ignored.txt", b"should-not-be-moved", 0o644),
+    ]);
+    let nested_zip = plugins_dir.join("app-64.zip");
+    fs::write(&nested_zip, &zip_bytes).unwrap();
+
+    let ctx = ScriptContext {
+        app: "obsidian-test".into(),
+        version: "1.0.0".into(),
+        bucket: Some("extras".into()),
+        architecture: "64bit".into(),
+        cmd: "install".into(),
+        fname: Some("Obsidian-1.0.0.exe".into()),
+        global: false,
+        dir: app_dir.clone(),
+        original_dir: app_dir.clone(),
+        persist_dir: tmp.path().join("persist"),
+        scoop_dir: tmp.path().to_path_buf(),
+        global_dir: tmp.path().join("global"),
+        buckets_dir: tmp.path().join("buckets"),
+        cache_dir: tmp.path().join("cache"),
+        cfg_path: tmp.path().join("config.json"),
+        manifest_path: None,
+        extra_env: Vec::new(),
+        extra_paths: Vec::new(),
+    };
+
+    // 1. Expand-ZipArchive with `$PLUGINSDIR`, ExtractDir, -Removal, utility helpers,
+    //    and benign Remove-Item on a missing optional file (like `$R0`).
+    let ok_scripts = vec![
+        r#"Expand-ZipArchive "$dir\`$PLUGINSDIR\app-64.zip" "$dir" "inner" -Removal"#.to_string(),
+        r#"Set-Content -LiteralPath "$dir\meta.txt" -Value ((strip_ext $fname) + '|' + (url_filename 'https://example.com/a.exe#/dl.7z'))"#.to_string(),
+        r#"Remove-Item "$dir\`$PLUGINSDIR", "$dir\`$R0" -Force -Recurse"#.to_string(),
+    ];
+    platform::run_lifecycle_scripts("pre_install", &ok_scripts, &ctx)
+        .await
+        .expect("archive helper script should succeed");
+
+    assert_eq!(
+        fs::read_to_string(app_dir.join("hello.txt")).unwrap(),
+        "hello-from-nested-zip"
+    );
+    assert!(!app_dir.join("ignored.txt").exists());
+    assert!(!plugins_dir.exists());
+    assert_eq!(
+        fs::read_to_string(app_dir.join("meta.txt")).unwrap().trim(),
+        "Obsidian-1.0.0|dl.7z"
+    );
+
+    // 2. Expand-7zipArchive on a missing file must throw and fail the script (no silent success).
+    let missing_7z = vec![r#"Expand-7zipArchive "$dir\does-not-exist.7z" "$dir""#.to_string()];
+    assert!(
+        platform::run_lifecycle_scripts("pre_install", &missing_7z, &ctx)
+            .await
+            .is_err(),
+        "Expand-7zipArchive on missing file must return Err"
+    );
+
+    // 3. Calling an unrecognized cmdlet must fail via POST_SCRIPT_CHECK instead of exiting 0.
+    let unknown_cmd = vec!["Invoke-DefinitelyNonExistentScoopHelper_12345".to_string()];
+    assert!(
+        platform::run_lifecycle_scripts("pre_install", &unknown_cmd, &ctx)
+            .await
+            .is_err(),
+        "CommandNotFoundException must fail the lifecycle script"
+    );
+}

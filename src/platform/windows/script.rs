@@ -96,9 +96,22 @@ foreach ($mfp in @('{manifest_path}', (Join-Path $dir 'scoop-manifest.json'), (J
         manifest_path = ps_escape(&manifest_path_str),
     );
 
+    // Clear $Error before manifest script execution, then fail cleanly if a direct call hits
+    // CommandNotFoundException (e.g., missing Scoop helper) while keeping ErrorActionPreference=Continue
+    // so harmless Remove-Item warnings on optional files still succeed.
+    const POST_SCRIPT_CHECK: &str = r#"if ($Error.Count -gt 0) {
+    foreach ($_hk_err in $Error) {
+        if ($_hk_err.Exception -is [System.Management.Automation.CommandNotFoundException] -and
+            (-not $_hk_err.InvocationInfo -or -not $_hk_err.InvocationInfo.MyCommand -or $_hk_err.InvocationInfo.MyCommand.Name -ne 'Get-Command')) {
+            exit 1
+        }
+    }
+}
+"#;
+
     // Explicitly prepend UTF-8 BOM so Windows PowerShell 5.1 reads CJK paths as UTF-8 instead of ANSI
     let body = format!(
-        "\u{feff}{vars_prelude}{SCOOP_PS_HELPERS}\n{}\n",
+        "\u{feff}{vars_prelude}{SCOOP_PS_HELPERS}\n$Error.Clear()\n{}\n{POST_SCRIPT_CHECK}",
         scripts.join("\n")
     );
 

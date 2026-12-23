@@ -210,3 +210,584 @@ function env_rm_path($manifest, $dir, $global, $arch) {
         }
     }
 }
+function is_directory($path) {
+    if ([string]::IsNullOrWhiteSpace($path)) { return $false }
+    return (Test-Path -LiteralPath $path -PathType Container)
+}
+function friendly_path($path) { return $path }
+function strip_ext($fname) {
+    if ([string]::IsNullOrEmpty($fname)) { return '' }
+    return ($fname -replace '\.[^\.\\\/]*$', '')
+}
+function url_filename($url) {
+    if ([string]::IsNullOrEmpty($url)) { return '' }
+    if ($url -match '#\/(.*)$') {
+        return [System.IO.Path]::GetFileName($Matches[1])
+    }
+    $clean = ($url -split '[?#]')[0].TrimEnd('/')
+    return [System.IO.Path]::GetFileName($clean)
+}
+function url_remote_filename($url) {
+    if ([string]::IsNullOrEmpty($url)) { return '' }
+    $clean = ($url -split '[?#]')[0].TrimEnd('/')
+    return [System.IO.Path]::GetFileName($clean)
+}
+function abort($msg, $exit_code = 1) {
+    error $msg
+    exit $exit_code
+}
+function get_config($name, $default = $null) {
+    if ([string]::IsNullOrWhiteSpace($name) -or [string]::IsNullOrWhiteSpace($cfgpath)) { return $default }
+    if (-not (Test-Path -LiteralPath $cfgpath -PathType Leaf)) { return $default }
+    try {
+        $cfg = Get-Content -LiteralPath $cfgpath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $prop = $cfg.PSObject.Properties | Where-Object { $_.Name -ieq $name } | Select-Object -First 1
+        if ($null -ne $prop -and $null -ne $prop.Value) { return $prop.Value }
+    } catch {}
+    return $default
+}
+function movedir($from, $to) {
+    if ([string]::IsNullOrWhiteSpace($from) -or [string]::IsNullOrWhiteSpace($to)) { return }
+    if (-not (Test-Path -LiteralPath $from)) { return }
+    $fromFull = [System.IO.Path]::GetFullPath($from).TrimEnd('\', '/')
+    $toFull = [System.IO.Path]::GetFullPath($to).TrimEnd('\', '/')
+    if ($fromFull -ieq $toFull) { return }
+    ensure $toFull | Out-Null
+    foreach ($item in @(Get-ChildItem -LiteralPath $fromFull -Force)) {
+        $dest = Join-Path $toFull $item.Name
+        if ($item.PSIsContainer) {
+            if (Test-Path -LiteralPath $dest -PathType Container) {
+                movedir $item.FullName $dest
+            } else {
+                if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force }
+                Move-Item -LiteralPath $item.FullName -Destination $dest -Force
+            }
+        } else {
+            if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force -Recurse }
+            Move-Item -LiteralPath $item.FullName -Destination $dest -Force
+        }
+    }
+    if (Test-Path -LiteralPath $fromFull) {
+        Remove-Item -LiteralPath $fromFull -Force -Recurse -ErrorAction SilentlyContinue
+    }
+}
+function _hk_split_args($raw) {
+    $result = [System.Collections.Generic.List[string]]::new()
+    if ($null -eq $raw) { return $result }
+    if ($raw -is [System.Array]) {
+        foreach ($el in $raw) {
+            if ($null -ne $el -and -not [string]::IsNullOrWhiteSpace([string]$el)) {
+                [void]$result.Add([string]$el)
+            }
+        }
+        return $result
+    }
+    $s = [string]$raw
+    if ([string]::IsNullOrWhiteSpace($s)) { return $result }
+    # Quote-aware tokenization preserving flags like `-p"my pass"` or `"-x!foo bar"`
+    $sb = [System.Text.StringBuilder]::new()
+    $quote = [char]0
+    for ($i = 0; $i -lt $s.Length; $i++) {
+        $c = $s[$i]
+        if ($quote -ne [char]0) {
+            if ($c -eq $quote) { $quote = [char]0 } else { [void]$sb.Append($c) }
+        } elseif ($c -eq '"' -or $c -eq "'") {
+            $quote = $c
+        } elseif ([char]::IsWhiteSpace($c)) {
+            if ($sb.Length -gt 0) {
+                [void]$result.Add($sb.ToString())
+                [void]$sb.Clear()
+            }
+        } else {
+            [void]$sb.Append($c)
+        }
+    }
+    if ($sb.Length -gt 0) { [void]$result.Add($sb.ToString()) }
+    return $result
+}
+function _hk_safe_subdir([string]$base, [string]$rel) {
+    $norm = $rel.Trim().Replace('/', '\').Trim('\')
+    if ([string]::IsNullOrEmpty($norm) -or $norm -eq '.') { return $base }
+    $segs = $norm.Split('\', [System.StringSplitOptions]::RemoveEmptyEntries)
+    foreach ($seg in $segs) {
+        if ($seg -eq '..' -or $seg.Contains(':')) {
+            throw "Unsafe ExtractDir '$rel': path traversal is not allowed."
+        }
+    }
+    $baseFull = [System.IO.Path]::GetFullPath($base).TrimEnd('\') + '\'
+    $candidate = [System.IO.Path]::GetFullPath((Join-Path $base $norm))
+    if (-not $candidate.StartsWith($baseFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Unsafe ExtractDir '$rel': resolves outside staging directory."
+    }
+    return $candidate
+}
+function Get-HelperPath {
+    param(
+        [Parameter(Mandatory = $true, Position = 0)]
+        [ValidateSet('7zip', 'Lessmsi', 'Innounp', 'Dark', 'Zstd')]
+        [string]$Helper
+    )
+    $candidates = [System.Collections.Generic.List[string]]::new()
+    $roots = @($scoopdir, $globaldir) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+    switch ($Helper.ToLowerInvariant()) {
+        '7zip' {
+            foreach ($r in $roots) {
+                [void]$candidates.Add((Join-Path $r 'apps\7zip\current\7z.exe'))
+                [void]$candidates.Add((Join-Path $r 'apps\7zip-zs\current\7z.exe'))
+                [void]$candidates.Add((Join-Path $r 'shims\7z.exe'))
+                [void]$candidates.Add((Join-Path $r 'shims\7za.exe'))
+            }
+            $exes = @('7z.exe', '7za.exe')
+        }
+        'innounp' {
+            foreach ($r in $roots) {
+                [void]$candidates.Add((Join-Path $r 'apps\innounp-unicode\current\innounp.exe'))
+                [void]$candidates.Add((Join-Path $r 'apps\innounp\current\innounp.exe'))
+                [void]$candidates.Add((Join-Path $r 'shims\innounp.exe'))
+            }
+            $exes = @('innounp.exe')
+        }
+        'lessmsi' {
+            foreach ($r in $roots) {
+                [void]$candidates.Add((Join-Path $r 'apps\lessmsi\current\lessmsi.exe'))
+                [void]$candidates.Add((Join-Path $r 'shims\lessmsi.exe'))
+            }
+            $exes = @('lessmsi.exe')
+        }
+        'dark' {
+            foreach ($r in $roots) {
+                [void]$candidates.Add((Join-Path $r 'apps\dark\current\dark.exe'))
+                [void]$candidates.Add((Join-Path $r 'apps\wixtoolset\current\dark.exe'))
+                [void]$candidates.Add((Join-Path $r 'shims\dark.exe'))
+            }
+            $exes = @('dark.exe')
+        }
+        'zstd' {
+            foreach ($r in $roots) {
+                [void]$candidates.Add((Join-Path $r 'apps\zstd\current\zstd.exe'))
+                [void]$candidates.Add((Join-Path $r 'shims\zstd.exe'))
+            }
+            $exes = @('zstd.exe')
+        }
+    }
+    foreach ($c in $candidates) {
+        if (Test-Path -LiteralPath $c -PathType Leaf) { return $c }
+    }
+    foreach ($exe in $exes) {
+        $found = Get-Command $exe -CommandType Application -ErrorAction Ignore | Select-Object -First 1
+        if ($found -and $found.Source) { return $found.Source }
+    }
+    return $null
+}
+function get_helper_path($helper) { return (Get-HelperPath -Helper $helper) }
+function Invoke-ExternalCommand {
+    param(
+        [Parameter(Mandatory = $true, Position = 0)][string]$FilePath,
+        [Parameter(Position = 1)][object]$ArgumentList,
+        [string]$Activity,
+        [string]$LogPath,
+        [switch]$RunAs,
+        [hashtable]$ContinueExitCodes
+    )
+    if ($Activity) { info $Activity }
+    $argsVec = @(_hk_split_args $ArgumentList)
+    if ($RunAs) {
+        $sp = @{ FilePath = $FilePath; Wait = $true; PassThru = $true; Verb = 'RunAs' }
+        if ($argsVec.Count -gt 0) { $sp['ArgumentList'] = $argsVec }
+        $proc = Start-Process @sp
+        $code = $proc.ExitCode
+    } else {
+        if ($LogPath) {
+            $out = & $FilePath @argsVec 2>&1
+            $code = $LASTEXITCODE
+            $out | Out-File -LiteralPath $LogPath -Encoding UTF8 -Append
+        } else {
+            & $FilePath @argsVec
+            $code = $LASTEXITCODE
+        }
+    }
+    if ($code -ne 0) {
+        if ($ContinueExitCodes -and $ContinueExitCodes.ContainsKey($code)) {
+            warn $ContinueExitCodes[$code]
+            return $true
+        }
+        return $false
+    }
+    return $true
+}
+function Expand-7zipArchive {
+    param(
+        [Parameter(Mandatory = $true, Position = 0)][string]$Path,
+        [Parameter(Position = 1)][string]$DestinationPath,
+        [Parameter(Position = 2)][string]$ExtractDir,
+        [object]$Switches,
+        [ValidateSet('All', 'Skip', 'Rename')][string]$Overwrite = 'All',
+        [string]$LogPath,
+        [switch]$Removal,
+        [switch]$PassThru
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Expand-7zipArchive: archive not found: $Path"
+    }
+    if ([string]::IsNullOrWhiteSpace($DestinationPath)) {
+        $DestinationPath = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($Path))
+    }
+    ensure $DestinationPath | Out-Null
+
+    $sevenZ = Get-HelperPath -Helper 7zip
+    if (-not $sevenZ) {
+        throw "Expand-7zipArchive: '7z.exe' not found. Install it with 'hk install 7zip'."
+    }
+
+    $hasExtractDir = -not [string]::IsNullOrWhiteSpace($ExtractDir) -and $ExtractDir.Trim() -ne '.'
+    $workDir = if ($hasExtractDir) {
+        Join-Path $DestinationPath ('.hk_extract_' + [guid]::NewGuid().ToString('N'))
+    } else {
+        $DestinationPath
+    }
+    ensure $workDir | Out-Null
+
+    try {
+        $argList = [System.Collections.Generic.List[string]]::new()
+        [void]$argList.Add('x')
+        [void]$argList.Add($Path)
+        [void]$argList.Add("-o$workDir")
+        [void]$argList.Add('-y')
+        [void]$argList.Add('-bd')
+        switch ($Overwrite) {
+            'Skip'   { [void]$argList.Add('-aos') }
+            'Rename' { [void]$argList.Add('-aou') }
+            default  { [void]$argList.Add('-aoa') }
+        }
+        $extra = @(_hk_split_args $Switches)
+        $hasPwdSwitch = $false
+        foreach ($sw in $extra) {
+            if ($sw -like '-p*') { $hasPwdSwitch = $true }
+            [void]$argList.Add($sw)
+        }
+        if (-not $hasPwdSwitch) {
+            [void]$argList.Add('-p')
+        }
+
+        $out = & $sevenZ @argList 2>&1
+        $code = $LASTEXITCODE
+        if ($LogPath) {
+            $out | Out-File -LiteralPath $LogPath -Encoding UTF8 -Append
+        }
+        if ($code -ne 0) {
+            $detail = ($out | Out-String).Trim()
+            throw "Expand-7zipArchive: 7z exited with code $code extracting '$Path'. $detail"
+        }
+
+        if ($hasExtractDir) {
+            $sub = _hk_safe_subdir $workDir $ExtractDir
+            if (-not (Test-Path -LiteralPath $sub -PathType Container)) {
+                throw "Expand-7zipArchive: ExtractDir '$ExtractDir' not found in '$Path'."
+            }
+            movedir $sub $DestinationPath
+        }
+    } finally {
+        if ($hasExtractDir -and (Test-Path -LiteralPath $workDir)) {
+            Remove-Item -LiteralPath $workDir -Force -Recurse -ErrorAction SilentlyContinue
+        }
+    }
+
+    if ($Removal -and (Test-Path -LiteralPath $Path)) {
+        Remove-Item -LiteralPath $Path -Force
+    }
+    if ($PassThru) { return $DestinationPath }
+}
+function extract_7zip($path, $to, $extract_dir) {
+    Expand-7zipArchive -Path $path -DestinationPath $to -ExtractDir $extract_dir
+}
+function Expand-ZipArchive {
+    param(
+        [Parameter(Mandatory = $true, Position = 0)][string]$Path,
+        [Parameter(Position = 1)][string]$DestinationPath,
+        [Parameter(Position = 2)][string]$ExtractDir,
+        [switch]$Removal
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Expand-ZipArchive: archive not found: $Path"
+    }
+    if ([string]::IsNullOrWhiteSpace($DestinationPath)) {
+        $DestinationPath = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($Path))
+    }
+    ensure $DestinationPath | Out-Null
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $hasExtractDir = -not [string]::IsNullOrWhiteSpace($ExtractDir) -and $ExtractDir.Trim() -ne '.'
+    $workDir = if ($hasExtractDir) {
+        Join-Path $DestinationPath ('.hk_extract_' + [guid]::NewGuid().ToString('N'))
+    } else {
+        $DestinationPath
+    }
+    ensure $workDir | Out-Null
+
+    $workFull = [System.IO.Path]::GetFullPath($workDir).TrimEnd('\') + '\'
+    $zip = $null
+    try {
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($Path)
+        foreach ($entry in $zip.Entries) {
+            $relName = $entry.FullName.Replace('/', '\').TrimStart('\')
+            if ([string]::IsNullOrEmpty($relName)) { continue }
+            $destPath = [System.IO.Path]::GetFullPath((Join-Path $workDir $relName))
+            if (-not $destPath.StartsWith($workFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Expand-ZipArchive: unsafe zip entry path '$($entry.FullName)'."
+            }
+            if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) {
+                ensure $destPath | Out-Null
+            } else {
+                $parent = [System.IO.Path]::GetDirectoryName($destPath)
+                if ($parent) { ensure $parent | Out-Null }
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destPath, $true)
+            }
+        }
+        $zip.Dispose()
+        $zip = $null
+
+        if ($hasExtractDir) {
+            $sub = _hk_safe_subdir $workDir $ExtractDir
+            if (-not (Test-Path -LiteralPath $sub -PathType Container)) {
+                throw "Expand-ZipArchive: ExtractDir '$ExtractDir' not found in '$Path'."
+            }
+            movedir $sub $DestinationPath
+        }
+    } finally {
+        if ($null -ne $zip) { $zip.Dispose() }
+        if ($hasExtractDir -and (Test-Path -LiteralPath $workDir)) {
+            Remove-Item -LiteralPath $workDir -Force -Recurse -ErrorAction SilentlyContinue
+        }
+    }
+
+    if ($Removal -and (Test-Path -LiteralPath $Path)) {
+        Remove-Item -LiteralPath $Path -Force
+    }
+}
+function extract_zip($path, $to, $extract_dir) {
+    Expand-ZipArchive -Path $path -DestinationPath $to -ExtractDir $extract_dir
+}
+function Expand-InnoArchive {
+    param(
+        [Parameter(Mandatory = $true, Position = 0)][string]$Path,
+        [Parameter(Position = 1)][string]$DestinationPath,
+        [Parameter(Position = 2)][string]$ExtractDir,
+        [object]$Switches,
+        [string]$LogPath,
+        [switch]$Removal
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Expand-InnoArchive: archive not found: $Path"
+    }
+    if ([string]::IsNullOrWhiteSpace($DestinationPath)) {
+        $DestinationPath = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($Path))
+    }
+    ensure $DestinationPath | Out-Null
+
+    $innounp = Get-HelperPath -Helper Innounp
+    if (-not $innounp) {
+        throw "Expand-InnoArchive: 'innounp.exe' not found. Install it with 'hk install innounp'."
+    }
+    $argList = [System.Collections.Generic.List[string]]::new()
+    [void]$argList.Add('-x')
+    [void]$argList.Add("-d$DestinationPath")
+    if (-not [string]::IsNullOrWhiteSpace($ExtractDir) -and $ExtractDir.Trim() -ne '.') {
+        $cleanDir = $ExtractDir.Trim().Replace('/', '\').Trim('\')
+        if ($cleanDir.Contains('..')) { throw "Expand-InnoArchive: unsafe ExtractDir '$ExtractDir'." }
+        [void]$argList.Add("-c$cleanDir")
+    }
+    [void]$argList.Add('-y')
+    foreach ($sw in @(_hk_split_args $Switches)) { [void]$argList.Add($sw) }
+    [void]$argList.Add($Path)
+
+    $out = & $innounp @argList 2>&1
+    $code = $LASTEXITCODE
+    if ($LogPath) { $out | Out-File -LiteralPath $LogPath -Encoding UTF8 -Append }
+    if ($code -ne 0) {
+        $detail = ($out | Out-String).Trim()
+        throw "Expand-InnoArchive: innounp exited with code $code extracting '$Path'. $detail"
+    }
+    if ($Removal -and (Test-Path -LiteralPath $Path)) {
+        Remove-Item -LiteralPath $Path -Force
+    }
+}
+function extract_inno($path, $to, $extract_dir) {
+    Expand-InnoArchive -Path $path -DestinationPath $to -ExtractDir $extract_dir
+}
+function Expand-MsiArchive {
+    param(
+        [Parameter(Mandatory = $true, Position = 0)][string]$Path,
+        [Parameter(Position = 1)][string]$DestinationPath,
+        [Parameter(Position = 2)][string]$ExtractDir,
+        [object]$Switches,
+        [string]$LogPath,
+        [switch]$Removal
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Expand-MsiArchive: archive not found: $Path"
+    }
+    if ([string]::IsNullOrWhiteSpace($DestinationPath)) {
+        $DestinationPath = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($Path))
+    }
+    ensure $DestinationPath | Out-Null
+
+    $hasExtractDir = -not [string]::IsNullOrWhiteSpace($ExtractDir) -and $ExtractDir.Trim() -ne '.'
+    $workDir = if ($hasExtractDir) {
+        Join-Path $DestinationPath ('.hk_extract_' + [guid]::NewGuid().ToString('N'))
+    } else {
+        $DestinationPath
+    }
+    ensure $workDir | Out-Null
+
+    try {
+        $lessmsi = Get-HelperPath -Helper Lessmsi
+        if ($lessmsi) {
+            $argList = [System.Collections.Generic.List[string]]::new()
+            [void]$argList.Add('x')
+            [void]$argList.Add($Path)
+            [void]$argList.Add(($workDir.TrimEnd('\') + '\'))
+            foreach ($sw in @(_hk_split_args $Switches)) { [void]$argList.Add($sw) }
+            $out = & $lessmsi @argList 2>&1
+            $code = $LASTEXITCODE
+            if ($LogPath) { $out | Out-File -LiteralPath $LogPath -Encoding UTF8 -Append }
+            if ($code -ne 0) {
+                throw "Expand-MsiArchive: lessmsi exited with code $code extracting '$Path'."
+            }
+        } else {
+            $msiArgs = [System.Collections.Generic.List[string]]::new()
+            [void]$msiArgs.Add('/a')
+            [void]$msiArgs.Add("`"$Path`"")
+            [void]$msiArgs.Add('/qn')
+            [void]$msiArgs.Add("TARGETDIR=`"$workDir`"")
+            foreach ($sw in @(_hk_split_args $Switches)) { [void]$msiArgs.Add($sw) }
+            if ($LogPath) {
+                [void]$msiArgs.Add('/l*v')
+                [void]$msiArgs.Add("`"$LogPath`"")
+            }
+            $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList ($msiArgs -join ' ') -Wait -PassThru -NoNewWindow
+            if ($proc.ExitCode -ne 0) {
+                throw "Expand-MsiArchive: msiexec exited with code $($proc.ExitCode) extracting '$Path'."
+            }
+        }
+
+        if ($hasExtractDir) {
+            $sub = _hk_safe_subdir $workDir $ExtractDir
+            if (-not (Test-Path -LiteralPath $sub -PathType Container)) {
+                throw "Expand-MsiArchive: ExtractDir '$ExtractDir' not found in '$Path'."
+            }
+            movedir $sub $DestinationPath
+        }
+    } finally {
+        if ($hasExtractDir -and (Test-Path -LiteralPath $workDir)) {
+            Remove-Item -LiteralPath $workDir -Force -Recurse -ErrorAction SilentlyContinue
+        }
+    }
+
+    if ($Removal -and (Test-Path -LiteralPath $Path)) {
+        Remove-Item -LiteralPath $Path -Force
+    }
+}
+function extract_msi($path, $to, $extract_dir) {
+    Expand-MsiArchive -Path $path -DestinationPath $to -ExtractDir $extract_dir
+}
+function Expand-ZstdArchive {
+    param(
+        [Parameter(Mandatory = $true, Position = 0)][string]$Path,
+        [Parameter(Position = 1)][string]$DestinationPath,
+        [Parameter(Position = 2)][string]$ExtractDir,
+        [switch]$Removal
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Expand-ZstdArchive: archive not found: $Path"
+    }
+    if ([string]::IsNullOrWhiteSpace($DestinationPath)) {
+        $DestinationPath = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($Path))
+    }
+    ensure $DestinationPath | Out-Null
+
+    $zstd = Get-HelperPath -Helper Zstd
+    if (-not $zstd) {
+        throw "Expand-ZstdArchive: 'zstd.exe' not found. Install it with 'hk install zstd'."
+    }
+    $leafName = [System.IO.Path]::GetFileName($Path)
+    $outName = if ($leafName -match '\.tzst$') {
+        (strip_ext $leafName) + '.tar'
+    } else {
+        strip_ext $leafName
+    }
+    if ([string]::IsNullOrWhiteSpace($outName)) { $outName = 'extracted' }
+    $outFile = Join-Path $DestinationPath $outName
+    $out = & $zstd -d -f $Path -o $outFile 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        $detail = ($out | Out-String).Trim()
+        throw "Expand-ZstdArchive: zstd exited with code $LASTEXITCODE extracting '$Path'. $detail"
+    }
+    if ($outFile -like '*.tar') {
+        Expand-7zipArchive -Path $outFile -DestinationPath $DestinationPath -ExtractDir $ExtractDir -Removal
+    }
+    if ($Removal -and (Test-Path -LiteralPath $Path)) {
+        Remove-Item -LiteralPath $Path -Force
+    }
+}
+function Expand-DarkArchive {
+    param(
+        [Parameter(Mandatory = $true, Position = 0)][string]$Path,
+        [Parameter(Position = 1)][string]$DestinationPath,
+        [Parameter(Position = 2)][string]$ExtractDir,
+        [object]$Switches,
+        [string]$LogPath,
+        [switch]$Removal
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Expand-DarkArchive: archive not found: $Path"
+    }
+    if ([string]::IsNullOrWhiteSpace($DestinationPath)) {
+        $DestinationPath = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($Path))
+    }
+    ensure $DestinationPath | Out-Null
+
+    $dark = Get-HelperPath -Helper Dark
+    if (-not $dark) {
+        throw "Expand-DarkArchive: 'dark.exe' not found. Install it with 'hk install dark'."
+    }
+    $hasExtractDir = -not [string]::IsNullOrWhiteSpace($ExtractDir) -and $ExtractDir.Trim() -ne '.'
+    $workDir = if ($hasExtractDir) {
+        Join-Path $DestinationPath ('.hk_extract_' + [guid]::NewGuid().ToString('N'))
+    } else {
+        $DestinationPath
+    }
+    ensure $workDir | Out-Null
+
+    try {
+        $argList = [System.Collections.Generic.List[string]]::new()
+        [void]$argList.Add('-nologo')
+        [void]$argList.Add('-x')
+        [void]$argList.Add($workDir)
+        foreach ($sw in @(_hk_split_args $Switches)) { [void]$argList.Add($sw) }
+        [void]$argList.Add($Path)
+
+        $out = & $dark @argList 2>&1
+        $code = $LASTEXITCODE
+        if ($LogPath) { $out | Out-File -LiteralPath $LogPath -Encoding UTF8 -Append }
+        if ($code -ne 0) {
+            $detail = ($out | Out-String).Trim()
+            throw "Expand-DarkArchive: dark exited with code $code extracting '$Path'. $detail"
+        }
+
+        if ($hasExtractDir) {
+            $sub = _hk_safe_subdir $workDir $ExtractDir
+            if (-not (Test-Path -LiteralPath $sub -PathType Container)) {
+                throw "Expand-DarkArchive: ExtractDir '$ExtractDir' not found in '$Path'."
+            }
+            movedir $sub $DestinationPath
+        }
+    } finally {
+        if ($hasExtractDir -and (Test-Path -LiteralPath $workDir)) {
+            Remove-Item -LiteralPath $workDir -Force -Recurse -ErrorAction SilentlyContinue
+        }
+    }
+
+    if ($Removal -and (Test-Path -LiteralPath $Path)) {
+        Remove-Item -LiteralPath $Path -Force
+    }
+}
