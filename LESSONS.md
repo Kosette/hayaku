@@ -59,6 +59,10 @@ A concise reference of real pitfalls, Windows-specific traps, and non-negotiable
   - Set `GIT_TERMINAL_PROMPT=0` and `Stdio::null()` for `stdin` so non-interactive installs never hang waiting for credentials/passwords.
   - Pass `-p` and `-bd` to `7z` (fail immediately on encrypted archives instead of prompting) and reject symlinks/unsafe paths during extraction.
   - Parse `file://` URLs with `url::Url::to_file_path()` so percent-encoded spaces (`%20`) and Windows drive paths decode properly.
+- **Archive extraction parity with Scoop / 7-Zip (`src/core/extract.rs`).**
+  - Single-file `.gz` archives (e.g., `tree-sitter-windows-x64.gz`) often rely on the RFC 1952 GZIP `FNAME` header (`tree-sitter.exe`) rather than stripping `.gz`. Always decode with `flate2::bufread::MultiGzDecoder`, read `header().filename()` (taking only a `validate_path_segment`-validated basename), and fall back to stripping `.gz` only when `FNAME` is absent or unsafe.
+  - Peek the first 512 bytes of single-file decompressed streams (`.gz`/`.xz`/`.lzma`/`.bz2`/`.zst`) for a valid `ustar` tar header + checksum so compressed tarballs renamed via `#/dl.gz` (or misnamed uncompressed `.tgz`) unpack directly without leaving raw `.tar` files behind.
+  - Route `.7z.exe`, `.rar`, `.cab`, `.lzh`/`.lha`, `.iso`, `.wim`, `.001`, and `ZipError::UnsupportedArchive` (Deflate64/LZMA/Zstd ZIPs) to external `7z` via Scoop's `apps/<helper>/current/` → `shims/` → `PATH` lookup, and emit an explicit warning when a relative `bin` shim target does not exist on disk.
 
 ## 8. Cross-Platform Packaging & Cargo Rebuild Gotcha
 

@@ -30,11 +30,22 @@ pub fn create_app_shims(
                 bin.target
             )));
         }
-        let target = if Path::new(&target_norm).is_absolute() {
-            Path::new(&target_norm).to_path_buf()
+        let (target, is_relative) = if Path::new(&target_norm).is_absolute() {
+            (Path::new(&target_norm).to_path_buf(), false)
         } else {
-            safe_join_rel(&current_dir, &bin.target, "bin target")?
+            (
+                safe_join_rel(&current_dir, &bin.target, "bin target")?,
+                true,
+            )
         };
+        if is_relative && !target.exists() {
+            crate::ui::warn(&format!(
+                "shim target '{}' for '{}' does not exist at {}",
+                bin.target,
+                app,
+                target.display()
+            ));
+        }
         let expanded_args = var_ctx.expand_lines(&bin.args);
         if expanded_args.iter().any(|a| a.contains(['\r', '\n', '\0'])) {
             return Err(HayakuError::Other(format!(

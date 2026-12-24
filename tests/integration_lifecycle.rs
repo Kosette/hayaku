@@ -1408,3 +1408,89 @@ async fn test_hdd_mode_opt_in_and_preallocation() {
     );
     assert!(server.range_count.load(Ordering::SeqCst) > before_range);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_gz_fname_tree_sitter_and_missing_shim_warning() {
+    let env = MockScoopEnv::new();
+
+    // Mirrors Scoop's `tree-sitter.json`: URL is `tree-sitter-windows-x64.gz` while the
+    // RFC 1952 GZIP `FNAME` header stores `tree-sitter.sh` and `bin` points to `tree-sitter.sh`.
+    let (gz_bytes, gz_hash) =
+        common::build_gz_with_fname(b"#!/bin/sh\necho tree-sitter-0.27.3\n", "tree-sitter.sh");
+    let (zip_bytes, zip_hash) = build_zip(&[("actual.sh", b"#!/bin/sh\necho ok\n", 0o755)]);
+
+    let mut files = HashMap::new();
+    files.insert("/tree-sitter-windows-x64.gz".to_string(), gz_bytes);
+    files.insert("/missing-bin.zip".to_string(), zip_bytes);
+    let server = MockHttpServer::start(files).await;
+
+    env.write_manifest(
+        "main",
+        "tree-sitter",
+        &format!(
+            r#"{{
+  "version": "0.27.3",
+  "url": "{url}",
+  "hash": "{gz_hash}",
+  "bin": "tree-sitter.sh"
+}}"#,
+            url = server.url("/tree-sitter-windows-x64.gz")
+        ),
+    );
+    env.write_manifest(
+        "main",
+        "badbin",
+        &format!(
+            r#"{{
+  "version": "1.0.0",
+  "url": "{url}",
+  "hash": "sha256:{zip_hash}",
+  "bin": "does-not-exist.sh"
+}}"#,
+            url = server.url("/missing-bin.zip")
+        ),
+    );
+
+    // 1. Install `tree-sitter`: extracts to `tree-sitter.sh` (via GZIP FNAME), NOT `tree-sitter-windows-x64`
+    let out = env.run_hk(&["install", "tree-sitter"]);
+    assert!(
+        out.status.success(),
+        "tree-sitter install failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        env.root
+            .join("apps/tree-sitter/current/tree-sitter.sh")
+            .is_file(),
+        "expected GZIP FNAME output tree-sitter.sh"
+    );
+    assert!(
+        !env.root
+            .join("apps/tree-sitter/current/tree-sitter-windows-x64")
+            .exists(),
+        "must not write stripped archive name when GZIP FNAME is present"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("does not exist"),
+        "unexpected missing-shim warning: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let shim_out = Command::new(env.root.join("shims/tree-sitter"))
+        .output()
+        .unwrap();
+    assert!(shim_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&shim_out.stdout).trim(),
+        "tree-sitter-0.27.3"
+    );
+
+    // 2. Install `badbin`: missing relative `bin` target emits explicit WARN on stderr
+    let warn_out = env.run_hk(&["install", "badbin"]);
+    assert!(warn_out.status.success());
+    let warn_stderr = String::from_utf8_lossy(&warn_out.stderr);
+    assert!(
+        warn_stderr.contains("shim target 'does-not-exist.sh' for 'badbin' does not exist"),
+        "expected missing-shim warning on stderr, got: {warn_stderr}"
+    );
+}

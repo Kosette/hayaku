@@ -44,6 +44,11 @@ pub fn verbose(msg: &str) {
 }
 
 #[inline]
+pub fn warn(msg: &str) {
+    eprintln!("{} {msg}", style_yellow("WARN "));
+}
+
+#[inline]
 pub fn color_enabled() -> bool {
     COLOR_ENABLED.load(Ordering::Relaxed)
 }

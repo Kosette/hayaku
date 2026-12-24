@@ -1,6 +1,7 @@
-use flate2::read::GzDecoder;
+use flate2::GzHeader;
+use flate2::bufread::MultiGzDecoder;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::core::fs_ops::{
@@ -9,9 +10,11 @@ use crate::core::fs_ops::{
 use crate::error::{HayakuError, Result};
 
 const EXTRACT_WRITE_BUF: usize = 64 * 1024;
+const EXTRACT_READ_BUF: usize = 128 * 1024;
 const EXTRACT_PREALLOC_MIN: u64 = 64 * 1024; // avoid syscall overhead on tiny MFT-resident files
 const EXTRACT_PREALLOC_MAX: u64 = 512 * 1024 * 1024; // 512 MiB cap against spoofed headers
 const LZMA_MEM_LIMIT_KB: u32 = 512 * 1024; // 512 MiB dictionary cap against decompression bombs
+const TAR_BLOCK_SIZE: usize = 512;
 
 /// Stream an archive entry to `out_path` with a 64 KiB `BufWriter`, pre-allocating contiguous
 /// extents for medium/large files (`64 KiB..=512 MiB`) and trimming if actual output is shorter.
@@ -50,7 +53,80 @@ pub struct ExtractOptions<'a> {
     pub extract_dir: Option<&'a str>,
     pub extract_to: Option<&'a str>,
     pub innosetup: bool,
-    pub shim_dirs: &'a [PathBuf],
+    pub use_lessmsi: bool,
+    pub scoop_roots: &'a [PathBuf],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SingleCompKind {
+    Gz,
+    Xz,
+    Lzma,
+    Bz2,
+    Zst,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveFormat<'a> {
+    InnoSetup,
+    Zip,
+    TarPlain,
+    TarCompressed(SingleCompKind),
+    SevenZip,
+    ExternalSevenZ,
+    Msi,
+    SingleCompressed {
+        kind: SingleCompKind,
+        fallback_name: &'a str,
+    },
+    Standalone,
+}
+
+fn classify_archive(logical_filename: &str, innosetup: bool) -> ArchiveFormat<'_> {
+    let lower = logical_filename.to_ascii_lowercase();
+    if innosetup && lower.ends_with(".exe") {
+        ArchiveFormat::InnoSetup
+    } else if lower.ends_with(".zip") || lower.ends_with(".nupkg") {
+        ArchiveFormat::Zip
+    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        ArchiveFormat::TarCompressed(SingleCompKind::Gz)
+    } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+        ArchiveFormat::TarCompressed(SingleCompKind::Xz)
+    } else if lower.ends_with(".tar.lzma") || lower.ends_with(".tlz") {
+        ArchiveFormat::TarCompressed(SingleCompKind::Lzma)
+    } else if lower.ends_with(".tar.bz2")
+        || lower.ends_with(".tbz2")
+        || lower.ends_with(".tbz")
+        || lower.ends_with(".tb2")
+        || lower.ends_with(".tz2")
+    {
+        ArchiveFormat::TarCompressed(SingleCompKind::Bz2)
+    } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
+        ArchiveFormat::TarCompressed(SingleCompKind::Zst)
+    } else if lower.ends_with(".tar") {
+        ArchiveFormat::TarPlain
+    } else if lower.ends_with(".7z") || lower.ends_with(".7z.exe") {
+        ArchiveFormat::SevenZip
+    } else if lower.ends_with(".rar")
+        || lower.ends_with(".cab")
+        || lower.ends_with(".lzh")
+        || lower.ends_with(".lha")
+        || lower.ends_with(".iso")
+        || lower.ends_with(".wim")
+        || lower.ends_with(".001")
+    {
+        ArchiveFormat::ExternalSevenZ
+    } else if lower.ends_with(".msi") {
+        ArchiveFormat::Msi
+    } else if let Some((kind, fallback_name)) = strip_single_file_comp_ext(logical_filename, &lower)
+    {
+        ArchiveFormat::SingleCompressed {
+            kind,
+            fallback_name,
+        }
+    } else {
+        ArchiveFormat::Standalone
+    }
 }
 
 /// Extract an archive (or place a standalone binary) into `dest_dir`,
@@ -71,7 +147,6 @@ pub fn extract_archive(
     };
     fs::create_dir_all(&target_dir).map_err(|e| HayakuError::io_path(&target_dir, e))?;
 
-    let lower = logical_filename.to_ascii_lowercase();
     let norm_prefix = normalize_extract_prefix(opts.extract_dir);
     crate::ui::verbose(&format!(
         "extract {} ({}) -> {} (extract_dir={:?})",
@@ -81,88 +156,262 @@ pub fn extract_archive(
         norm_prefix
     ));
 
-    if opts.innosetup && lower.ends_with(".exe") {
-        extract_innosetup(
+    match classify_archive(logical_filename, opts.innosetup) {
+        ArchiveFormat::InnoSetup => extract_innosetup(
             archive_path,
             &target_dir,
             norm_prefix.as_deref(),
-            opts.shim_dirs,
-        )
-    } else if lower.ends_with(".zip") || lower.ends_with(".nupkg") {
-        extract_zip(archive_path, &target_dir, norm_prefix.as_deref())
-    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        let f = File::open(archive_path).map_err(|e| HayakuError::io_path(archive_path, e))?;
-        let dec = GzDecoder::new(BufReader::with_capacity(128 * 1024, f));
-        extract_tar_reader(dec, archive_path, &target_dir, norm_prefix.as_deref())
-    } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
-        extract_tar_xz_streaming(archive_path, &target_dir, norm_prefix.as_deref())
-    } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
-        let f = File::open(archive_path).map_err(|e| HayakuError::io_path(archive_path, e))?;
-        let dec = ruzstd::decoding::StreamingDecoder::new(BufReader::with_capacity(128 * 1024, f))
-            .map_err(|e| HayakuError::Extract {
-                archive: archive_path.display().to_string(),
-                message: format!("zstd init failed: {e}"),
-            })?;
-        extract_tar_reader(dec, archive_path, &target_dir, norm_prefix.as_deref())
-    } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
-        let f = File::open(archive_path).map_err(|e| HayakuError::io_path(archive_path, e))?;
-        let dec = bzip2_rs::DecoderReader::new(BufReader::with_capacity(128 * 1024, f));
-        extract_tar_reader(dec, archive_path, &target_dir, norm_prefix.as_deref())
-    } else if lower.ends_with(".tar") {
-        let f = File::open(archive_path).map_err(|e| HayakuError::io_path(archive_path, e))?;
-        extract_tar_reader(
-            BufReader::with_capacity(128 * 1024, f),
+            opts.scoop_roots,
+        ),
+        ArchiveFormat::Zip => extract_zip(
             archive_path,
             &target_dir,
             norm_prefix.as_deref(),
-        )
-    } else if lower.ends_with(".7z") {
-        extract_7z(
+            opts.scoop_roots,
+        ),
+        ArchiveFormat::TarPlain => {
+            let f = File::open(archive_path).map_err(|e| HayakuError::io_path(archive_path, e))?;
+            extract_tar_reader(
+                BufReader::with_capacity(EXTRACT_READ_BUF, f),
+                archive_path,
+                &target_dir,
+                norm_prefix.as_deref(),
+            )
+        }
+        ArchiveFormat::TarCompressed(kind) => {
+            extract_compressed_tar(archive_path, kind, &target_dir, norm_prefix.as_deref())
+        }
+        ArchiveFormat::SevenZip => extract_7z(
             archive_path,
             &target_dir,
             norm_prefix.as_deref(),
-            opts.shim_dirs,
-        )
-    } else if lower.ends_with(".msi") {
-        extract_msi(archive_path, &target_dir, norm_prefix.as_deref())
-    } else if let Some(out_name) = strip_single_file_comp_ext(logical_filename, &lower) {
-        extract_single_compressed_file(archive_path, &lower, &target_dir, out_name)
-    } else {
-        // Standalone file / binary (e.g., .exe, .sh, .jar, etc.)
-        let safe_name = validate_path_segment(logical_filename, "standalone filename")?;
-        let out_path = target_dir.join(safe_name);
-        fs::copy(archive_path, &out_path).map_err(|e| HayakuError::io_path(&out_path, e))?;
-        maybe_mark_executable(&out_path, safe_name);
-        Ok(())
+            opts.scoop_roots,
+        ),
+        ArchiveFormat::ExternalSevenZ => extract_via_external_7z(
+            archive_path,
+            &target_dir,
+            norm_prefix.as_deref(),
+            opts.scoop_roots,
+            "archive format requires external 7z (install via: hk install 7zip)",
+        ),
+        ArchiveFormat::Msi => extract_msi(
+            archive_path,
+            &target_dir,
+            norm_prefix.as_deref(),
+            opts.use_lessmsi,
+            opts.scoop_roots,
+        ),
+        ArchiveFormat::SingleCompressed {
+            kind,
+            fallback_name,
+        } => extract_single_compressed_file(
+            archive_path,
+            kind,
+            &target_dir,
+            fallback_name,
+            norm_prefix.as_deref(),
+        ),
+        ArchiveFormat::Standalone => {
+            // Standalone file / binary (e.g., .exe, .sh, .jar, *.zip_, etc.)
+            let safe_name = validate_path_segment(logical_filename, "standalone filename")?;
+            let out_path = target_dir.join(safe_name);
+            fs::copy(archive_path, &out_path).map_err(|e| HayakuError::io_path(&out_path, e))?;
+            maybe_mark_executable(&out_path, safe_name);
+            Ok(())
+        }
     }
 }
 
-/// Stream `.tar.xz` directly from `lzma_rust2::XzReader` into `tar::Archive`
-/// with zero temporary `.tar` files on disk and bounded dictionary memory.
-fn extract_tar_xz_streaming(
+/// Stream a compressed `.tar.*` archive directly into `tar::Archive` with zero temp `.tar` files.
+/// For `.tar.gz`/`.tgz`, transparently falls back to plain tar if the file is an uncompressed tar
+/// misnamed with a `.tgz`/`.tar.gz` extension.
+fn extract_compressed_tar(
     archive_path: &Path,
+    kind: SingleCompKind,
     target_dir: &Path,
     extract_prefix: Option<&str>,
 ) -> Result<()> {
-    let f = File::open(archive_path).map_err(|e| HayakuError::io_path(archive_path, e))?;
-    let dec = lzma_rust2::XzReader::new_mem_limit(
-        BufReader::with_capacity(128 * 1024, f),
-        true,
-        LZMA_MEM_LIMIT_KB,
-    );
-    extract_tar_reader(dec, archive_path, target_dir, extract_prefix)
+    let mut f = File::open(archive_path).map_err(|e| HayakuError::io_path(archive_path, e))?;
+    if kind == SingleCompKind::Gz {
+        let mut head = [0u8; TAR_BLOCK_SIZE];
+        let n = read_up_to(&mut f, &mut head).map_err(|e| HayakuError::io_path(archive_path, e))?;
+        f.seek(SeekFrom::Start(0))
+            .map_err(|e| HayakuError::io_path(archive_path, e))?;
+        let is_gzip_magic = n >= 2 && head[0] == 0x1f && head[1] == 0x8b;
+        if !is_gzip_magic && n == TAR_BLOCK_SIZE && is_valid_tar_header(&head) {
+            return extract_tar_reader(
+                BufReader::with_capacity(EXTRACT_READ_BUF, f),
+                archive_path,
+                target_dir,
+                extract_prefix,
+            );
+        }
+    }
+
+    let reader = BufReader::with_capacity(EXTRACT_READ_BUF, f);
+    match kind {
+        SingleCompKind::Gz => {
+            let dec = MultiGzDecoder::new(reader);
+            extract_tar_reader(dec, archive_path, target_dir, extract_prefix)
+        }
+        SingleCompKind::Xz => {
+            let dec = lzma_rust2::XzReader::new_mem_limit(reader, true, LZMA_MEM_LIMIT_KB);
+            extract_tar_reader(dec, archive_path, target_dir, extract_prefix)
+        }
+        SingleCompKind::Lzma => {
+            let dec = lzma_rust2::LzmaReader::new_mem_limit(reader, LZMA_MEM_LIMIT_KB, None)
+                .map_err(|e| HayakuError::Extract {
+                    archive: archive_path.display().to_string(),
+                    message: format!("lzma init failed: {e}"),
+                })?;
+            extract_tar_reader(dec, archive_path, target_dir, extract_prefix)
+        }
+        SingleCompKind::Bz2 => {
+            let dec = bzip2_rs::DecoderReader::new(reader);
+            extract_tar_reader(dec, archive_path, target_dir, extract_prefix)
+        }
+        SingleCompKind::Zst => {
+            let dec = ruzstd::decoding::StreamingDecoder::new(reader).map_err(|e| {
+                HayakuError::Extract {
+                    archive: archive_path.display().to_string(),
+                    message: format!("zstd init failed: {e}"),
+                }
+            })?;
+            extract_tar_reader(dec, archive_path, target_dir, extract_prefix)
+        }
+    }
 }
 
-fn strip_single_file_comp_ext<'a>(logical_filename: &'a str, lower: &str) -> Option<&'a str> {
-    for ext in [".gz", ".xz", ".lzma", ".bz2", ".zst"] {
+fn strip_single_file_comp_ext<'a>(
+    logical_filename: &'a str,
+    lower: &str,
+) -> Option<(SingleCompKind, &'a str)> {
+    const EXTS: [(&str, SingleCompKind); 5] = [
+        (".gz", SingleCompKind::Gz),
+        (".xz", SingleCompKind::Xz),
+        (".lzma", SingleCompKind::Lzma),
+        (".bz2", SingleCompKind::Bz2),
+        (".zst", SingleCompKind::Zst),
+    ];
+    for (ext, kind) in EXTS {
         if lower.ends_with(ext) {
             let trimmed = &logical_filename[..logical_filename.len() - ext.len()];
             if !trimmed.is_empty() {
-                return Some(trimmed);
+                return Some((kind, trimmed));
             }
         }
     }
     None
+}
+
+/// Resolve the target filename for a single-file `.gz` archive matching Scoop / 7-Zip behavior:
+/// prefer the RFC 1952 `FNAME` header basename when present and path-safe (e.g.,
+/// `tree-sitter-windows-x64.gz` -> `tree-sitter.exe`), falling back to `fallback_name`.
+fn resolve_gz_output_name(header: Option<&GzHeader>, fallback_name: &str) -> String {
+    if let Some(raw_bytes) = header.and_then(GzHeader::filename) {
+        let decoded = match std::str::from_utf8(raw_bytes) {
+            Ok(s) => s.to_string(),
+            // RFC 1952 specifies ISO 8859-1 (Latin-1) for FNAME
+            Err(_) => raw_bytes.iter().map(|&b| b as char).collect(),
+        };
+        let cleaned = decoded.trim_end_matches('\0').trim();
+        if let Some(base) = cleaned.rsplit(['/', '\\']).next().map(str::trim)
+            && !base.is_empty()
+            && validate_path_segment(base, "gzip FNAME").is_ok()
+        {
+            return base.to_string();
+        }
+    }
+    fallback_name.to_string()
+}
+
+/// Read up to `buf.len()` bytes, retrying short reads until either `buf` is full or EOF is reached.
+fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// Verify whether a 512-byte block is a valid POSIX/GNU tar header (ustar magic + octal checksum).
+fn is_valid_tar_header(block: &[u8]) -> bool {
+    if block.len() < TAR_BLOCK_SIZE {
+        return false;
+    }
+    let magic = &block[257..263];
+    if magic != b"ustar\0" && magic != b"ustar " {
+        return false;
+    }
+    let raw_cksum = &block[148..156];
+    let Ok(cksum_str) = std::str::from_utf8(raw_cksum) else {
+        return false;
+    };
+    let trimmed = cksum_str.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(expected) = i64::from_str_radix(trimmed, 8) else {
+        return false;
+    };
+
+    let mut unsigned_sum: i64 = 0;
+    let mut signed_sum: i64 = 0;
+    for (i, &b) in block[..TAR_BLOCK_SIZE].iter().enumerate() {
+        let byte = if (148..156).contains(&i) { b' ' } else { b };
+        unsigned_sum += i64::from(byte);
+        signed_sum += i64::from(byte as i8);
+    }
+    expected == unsigned_sum || expected == signed_sum
+}
+
+/// Stream a single-file decompressed payload either directly into `extract_tar_reader` (when the
+/// payload is an embedded `.tar` archive) or to a single output file in `target_dir`.
+fn extract_decompressed_stream<R: Read>(
+    mut reader: R,
+    archive_path: &Path,
+    target_dir: &Path,
+    out_name: &str,
+    extract_prefix: Option<&str>,
+    force_tar: bool,
+    codec_label: &str,
+) -> Result<()> {
+    if force_tar {
+        return extract_tar_reader(reader, archive_path, target_dir, extract_prefix);
+    }
+
+    let mut head = [0u8; TAR_BLOCK_SIZE];
+    let n = read_up_to(&mut reader, &mut head).map_err(|e| HayakuError::Extract {
+        archive: archive_path.display().to_string(),
+        message: format!("{codec_label} decompression failed: {e}"),
+    })?;
+
+    if n == TAR_BLOCK_SIZE && is_valid_tar_header(&head) {
+        let chained = io::Cursor::new(head).chain(reader);
+        return extract_tar_reader(chained, archive_path, target_dir, extract_prefix);
+    }
+
+    let safe_name = validate_path_segment(out_name, "compressed output filename")?;
+    let out_path = target_dir.join(safe_name);
+    let out_file = File::create(&out_path).map_err(|e| HayakuError::io_path(&out_path, e))?;
+    let mut writer = BufWriter::with_capacity(EXTRACT_WRITE_BUF, out_file);
+    writer
+        .write_all(&head[..n])
+        .map_err(|e| HayakuError::io_path(&out_path, e))?;
+    io::copy(&mut reader, &mut writer).map_err(|e| HayakuError::Extract {
+        archive: archive_path.display().to_string(),
+        message: format!("{codec_label} decompression failed: {e}"),
+    })?;
+    writer
+        .flush()
+        .map_err(|e| HayakuError::io_path(&out_path, e))?;
+    maybe_mark_executable(&out_path, safe_name);
+    Ok(())
 }
 
 fn maybe_mark_executable(out_path: &Path, filename: &str) {
@@ -186,53 +435,91 @@ fn maybe_mark_executable(out_path: &Path, filename: &str) {
 
 fn extract_single_compressed_file(
     archive_path: &Path,
-    lower: &str,
+    kind: SingleCompKind,
     target_dir: &Path,
-    out_name: &str,
+    fallback_name: &str,
+    extract_prefix: Option<&str>,
 ) -> Result<()> {
-    let safe_name = validate_path_segment(out_name, "compressed output filename")?;
-    let out_path = target_dir.join(safe_name);
     let f = File::open(archive_path).map_err(|e| HayakuError::io_path(archive_path, e))?;
-    let reader = BufReader::with_capacity(128 * 1024, f);
-    let out_file = File::create(&out_path).map_err(|e| HayakuError::io_path(&out_path, e))?;
-    let mut writer = BufWriter::with_capacity(EXTRACT_WRITE_BUF, out_file);
+    let reader = BufReader::with_capacity(EXTRACT_READ_BUF, f);
 
-    if lower.ends_with(".gz") {
-        let mut dec = GzDecoder::new(reader);
-        io::copy(&mut dec, &mut writer).map_err(|e| HayakuError::io_path(&out_path, e))?;
-    } else if lower.ends_with(".xz") {
-        let mut dec = lzma_rust2::XzReader::new_mem_limit(reader, true, LZMA_MEM_LIMIT_KB);
-        io::copy(&mut dec, &mut writer).map_err(|e| HayakuError::Extract {
-            archive: archive_path.display().to_string(),
-            message: format!("xz decompression failed: {e}"),
-        })?;
-    } else if lower.ends_with(".lzma") {
-        let mut dec = lzma_rust2::LzmaReader::new_mem_limit(reader, LZMA_MEM_LIMIT_KB, None)
-            .map_err(|e| HayakuError::Extract {
-                archive: archive_path.display().to_string(),
-                message: format!("lzma init failed: {e}"),
+    match kind {
+        SingleCompKind::Gz => {
+            let dec = MultiGzDecoder::new(reader);
+            let out_name = resolve_gz_output_name(dec.header(), fallback_name);
+            let force_tar = out_name.to_ascii_lowercase().ends_with(".tar");
+            extract_decompressed_stream(
+                dec,
+                archive_path,
+                target_dir,
+                &out_name,
+                extract_prefix,
+                force_tar,
+                "gzip",
+            )
+        }
+        SingleCompKind::Xz => {
+            let dec = lzma_rust2::XzReader::new_mem_limit(reader, true, LZMA_MEM_LIMIT_KB);
+            let force_tar = fallback_name.to_ascii_lowercase().ends_with(".tar");
+            extract_decompressed_stream(
+                dec,
+                archive_path,
+                target_dir,
+                fallback_name,
+                extract_prefix,
+                force_tar,
+                "xz",
+            )
+        }
+        SingleCompKind::Lzma => {
+            let dec = lzma_rust2::LzmaReader::new_mem_limit(reader, LZMA_MEM_LIMIT_KB, None)
+                .map_err(|e| HayakuError::Extract {
+                    archive: archive_path.display().to_string(),
+                    message: format!("lzma init failed: {e}"),
+                })?;
+            let force_tar = fallback_name.to_ascii_lowercase().ends_with(".tar");
+            extract_decompressed_stream(
+                dec,
+                archive_path,
+                target_dir,
+                fallback_name,
+                extract_prefix,
+                force_tar,
+                "lzma",
+            )
+        }
+        SingleCompKind::Bz2 => {
+            let dec = bzip2_rs::DecoderReader::new(reader);
+            let force_tar = fallback_name.to_ascii_lowercase().ends_with(".tar");
+            extract_decompressed_stream(
+                dec,
+                archive_path,
+                target_dir,
+                fallback_name,
+                extract_prefix,
+                force_tar,
+                "bzip2",
+            )
+        }
+        SingleCompKind::Zst => {
+            let dec = ruzstd::decoding::StreamingDecoder::new(reader).map_err(|e| {
+                HayakuError::Extract {
+                    archive: archive_path.display().to_string(),
+                    message: format!("zstd init failed: {e}"),
+                }
             })?;
-        io::copy(&mut dec, &mut writer).map_err(|e| HayakuError::Extract {
-            archive: archive_path.display().to_string(),
-            message: format!("lzma decompression failed: {e}"),
-        })?;
-    } else if lower.ends_with(".bz2") {
-        let mut dec = bzip2_rs::DecoderReader::new(reader);
-        io::copy(&mut dec, &mut writer).map_err(|e| HayakuError::io_path(&out_path, e))?;
-    } else if lower.ends_with(".zst") {
-        let mut dec =
-            ruzstd::decoding::StreamingDecoder::new(reader).map_err(|e| HayakuError::Extract {
-                archive: archive_path.display().to_string(),
-                message: format!("zstd init failed: {e}"),
-            })?;
-        io::copy(&mut dec, &mut writer).map_err(|e| HayakuError::io_path(&out_path, e))?;
+            let force_tar = fallback_name.to_ascii_lowercase().ends_with(".tar");
+            extract_decompressed_stream(
+                dec,
+                archive_path,
+                target_dir,
+                fallback_name,
+                extract_prefix,
+                force_tar,
+                "zstd",
+            )
+        }
     }
-
-    writer
-        .flush()
-        .map_err(|e| HayakuError::io_path(&out_path, e))?;
-    maybe_mark_executable(&out_path, out_name);
-    Ok(())
 }
 
 /// Unpack an InnoSetup installer using external `innounp` / `innounp-unicode`,
@@ -241,14 +528,25 @@ fn extract_innosetup(
     archive_path: &Path,
     dest_dir: &Path,
     extract_prefix: Option<&str>,
-    shim_dirs: &[PathBuf],
+    scoop_roots: &[PathBuf],
 ) -> Result<()> {
+    let app_rels: &[&str] = if cfg!(windows) {
+        &[
+            "apps/innounp-unicode/current/innounp.exe",
+            "apps/innounp/current/innounp.exe",
+        ]
+    } else {
+        &[
+            "apps/innounp-unicode/current/innounp",
+            "apps/innounp/current/innounp",
+        ]
+    };
     let names: &[&str] = if cfg!(windows) {
         &["innounp.exe", "innounp-unicode.exe"]
     } else {
         &["innounp", "innounp-unicode"]
     };
-    let Some(innounp) = find_external_tool(shim_dirs, names) else {
+    let Some(innounp) = find_scoop_helper(scoop_roots, app_rels, names) else {
         return Err(HayakuError::Extract {
             archive: archive_path.display().to_string(),
             message: "InnoSetup extraction requires 'innounp' (install via: hk install innounp)"
@@ -300,10 +598,23 @@ fn extract_innosetup(
     Ok(())
 }
 
-fn find_external_tool(shim_dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
-    for dir in shim_dirs {
-        for name in names {
-            let candidate = dir.join(name);
+/// Locate an external Scoop helper tool checking `<scoop_root>/apps/...`, `<scoop_root>/shims/`,
+/// and system `PATH` (matching Scoop's `Get-HelperPath` search priority).
+fn find_scoop_helper(
+    scoop_roots: &[PathBuf],
+    app_rel_candidates: &[&str],
+    exe_names: &[&str],
+) -> Option<PathBuf> {
+    for root in scoop_roots {
+        for rel in app_rel_candidates {
+            let candidate = root.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        let shims = root.join("shims");
+        for name in exe_names {
+            let candidate = shims.join(name);
             if candidate.is_file() {
                 return Some(candidate);
             }
@@ -312,7 +623,7 @@ fn find_external_tool(shim_dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> 
 
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
-            for name in names {
+            for name in exe_names {
                 let candidate = dir.join(name);
                 if candidate.is_file() {
                     return Some(candidate);
@@ -321,6 +632,20 @@ fn find_external_tool(shim_dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> 
         }
     }
     None
+}
+
+fn find_7zip_binary(scoop_roots: &[PathBuf]) -> Option<PathBuf> {
+    let app_rels: &[&str] = if cfg!(windows) {
+        &["apps/7zip/current/7z.exe", "apps/7zip-zs/current/7z.exe"]
+    } else {
+        &["apps/7zip/current/7z", "apps/7zip-zs/current/7z"]
+    };
+    let names: &[&str] = if cfg!(windows) {
+        &["7z.exe", "7za.exe"]
+    } else {
+        &["7z", "7za"]
+    };
+    find_scoop_helper(scoop_roots, app_rels, names)
 }
 
 fn normalize_extract_prefix(extract_dir: Option<&str>) -> Option<String> {
@@ -369,22 +694,53 @@ fn map_entry_path(raw: &Path, extract_prefix: Option<&str>) -> Option<PathBuf> {
     (!clean.as_os_str().is_empty()).then_some(clean)
 }
 
-fn extract_zip(archive_path: &Path, dest_dir: &Path, extract_prefix: Option<&str>) -> Result<()> {
+fn extract_zip(
+    archive_path: &Path,
+    dest_dir: &Path,
+    extract_prefix: Option<&str>,
+    scoop_roots: &[PathBuf],
+) -> Result<()> {
     let file = File::open(archive_path).map_err(|e| HayakuError::io_path(archive_path, e))?;
-    let mut archive =
-        zip::ZipArchive::new(BufReader::with_capacity(128 * 1024, file)).map_err(|e| {
-            HayakuError::Extract {
+    let mut archive = match zip::ZipArchive::new(BufReader::with_capacity(EXTRACT_READ_BUF, file)) {
+        Ok(a) => a,
+        Err(zip::result::ZipError::UnsupportedArchive(reason)) => {
+            return extract_via_external_7z(
+                archive_path,
+                dest_dir,
+                extract_prefix,
+                scoop_roots,
+                &format!("native zip unsupported ({reason}) and external 7z unavailable"),
+            );
+        }
+        Err(e) => {
+            return Err(HayakuError::Extract {
                 archive: archive_path.display().to_string(),
                 message: e.to_string(),
-            }
-        })?;
+            });
+        }
+    };
 
     let mut matched = 0usize;
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| HayakuError::Extract {
-            archive: archive_path.display().to_string(),
-            message: e.to_string(),
-        })?;
+        let mut entry = match archive.by_index(i) {
+            Ok(e) => e,
+            Err(zip::result::ZipError::UnsupportedArchive(reason)) => {
+                // Non-Deflate compression inside ZIP (e.g. Deflate64, LZMA, Zstd, BZip2)
+                return extract_via_external_7z(
+                    archive_path,
+                    dest_dir,
+                    extract_prefix,
+                    scoop_roots,
+                    &format!("native zip unsupported ({reason}) and external 7z unavailable"),
+                );
+            }
+            Err(e) => {
+                return Err(HayakuError::Extract {
+                    archive: archive_path.display().to_string(),
+                    message: e.to_string(),
+                });
+            }
+        };
 
         if entry.is_symlink() {
             continue;
@@ -491,7 +847,7 @@ fn extract_7z(
     archive_path: &Path,
     dest_dir: &Path,
     extract_prefix: Option<&str>,
-    shim_dirs: &[PathBuf],
+    scoop_roots: &[PathBuf],
 ) -> Result<()> {
     let work_dir = if extract_prefix.is_some() {
         dest_dir.join(format!(".extract_staging.{}", unique_temp_suffix()))
@@ -500,37 +856,87 @@ fn extract_7z(
     };
     fs::create_dir_all(&work_dir).map_err(|e| HayakuError::io_path(&work_dir, e))?;
 
-    let native_res = sevenz_rust2::decompress_file(archive_path, &work_dir);
-    if let Err(native_err) = native_res {
-        // Fallback to external `7z` binary (in Scoop shims or PATH) if installed
-        let tool_names: &[&str] = if cfg!(windows) {
-            &["7z.exe", "7za.exe"]
-        } else {
-            &["7z", "7za"]
-        };
-        let seven_z =
-            find_external_tool(shim_dirs, tool_names).unwrap_or_else(|| PathBuf::from("7z"));
-        let status = std::process::Command::new(&seven_z)
-            .arg("x")
-            .arg("-y")
-            .arg("-bd")
-            .arg("-p")
-            .arg("-snl")
-            .arg(format!("-o{}", work_dir.display()))
-            .arg(archive_path)
-            .stdin(std::process::Stdio::null())
-            .output();
-        match status {
-            Ok(out) if out.status.success() => {}
-            _ => {
-                if extract_prefix.is_some() {
-                    let _ = remove_dir_parallel_safe(&work_dir);
-                }
-                return Err(HayakuError::Extract {
-                    archive: archive_path.display().to_string(),
-                    message: format!("native 7z failed ({native_err}) and external 7z unavailable"),
-                });
+    if let Err(native_err) = sevenz_rust2::decompress_file(archive_path, &work_dir) {
+        if extract_prefix.is_some() {
+            let _ = remove_dir_parallel_safe(&work_dir);
+        }
+        return extract_via_external_7z(
+            archive_path,
+            dest_dir,
+            extract_prefix,
+            scoop_roots,
+            &format!("native 7z failed ({native_err}) and external 7z unavailable"),
+        );
+    }
+
+    if let Some(prefix) = extract_prefix {
+        let res = move_extracted_subdir(&work_dir, dest_dir, prefix, archive_path);
+        let _ = remove_dir_parallel_safe(&work_dir);
+        res?;
+    }
+    Ok(())
+}
+
+/// Extract an archive via external `7z` / `7za` (`-y -bd -p -snl -aoa`) with isolated staging for `extract_dir`.
+fn extract_via_external_7z(
+    archive_path: &Path,
+    dest_dir: &Path,
+    extract_prefix: Option<&str>,
+    scoop_roots: &[PathBuf],
+    unavailable_msg: &str,
+) -> Result<()> {
+    let Some(seven_z) = find_7zip_binary(scoop_roots) else {
+        return Err(HayakuError::Extract {
+            archive: archive_path.display().to_string(),
+            message: unavailable_msg.to_string(),
+        });
+    };
+
+    let work_dir = if extract_prefix.is_some() {
+        dest_dir.join(format!(".extract_staging.{}", unique_temp_suffix()))
+    } else {
+        dest_dir.to_path_buf()
+    };
+    fs::create_dir_all(&work_dir).map_err(|e| HayakuError::io_path(&work_dir, e))?;
+
+    let output = std::process::Command::new(&seven_z)
+        .arg("x")
+        .arg("-y")
+        .arg("-bd")
+        .arg("-p")
+        .arg("-snl")
+        .arg("-aoa")
+        .arg(format!("-o{}", work_dir.display()))
+        .arg(archive_path)
+        .stdin(std::process::Stdio::null())
+        .output();
+
+    match output {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            if extract_prefix.is_some() {
+                let _ = remove_dir_parallel_safe(&work_dir);
             }
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(HayakuError::Extract {
+                archive: archive_path.display().to_string(),
+                message: if detail.is_empty() {
+                    format!("external 7z exited with {}", out.status)
+                } else {
+                    format!("external 7z exited with {}: {detail}", out.status)
+                },
+            });
+        }
+        Err(e) => {
+            if extract_prefix.is_some() {
+                let _ = remove_dir_parallel_safe(&work_dir);
+            }
+            return Err(HayakuError::Extract {
+                archive: archive_path.display().to_string(),
+                message: format!("{unavailable_msg} ({e})"),
+            });
         }
     }
 
@@ -614,7 +1020,76 @@ fn merge_move_entry(src: &Path, dst: &Path) -> Result<()> {
     }
 }
 
-fn extract_msi(archive_path: &Path, dest_dir: &Path, extract_prefix: Option<&str>) -> Result<()> {
+#[cfg(windows)]
+fn run_lessmsi(lessmsi: &Path, archive_path: &Path, work_dir: &Path) -> Result<()> {
+    let mut dest_arg = work_dir.to_string_lossy().into_owned();
+    if !dest_arg.ends_with('\\') {
+        dest_arg.push('\\');
+    }
+    let output = std::process::Command::new(lessmsi)
+        .arg("x")
+        .arg(archive_path)
+        .arg(&dest_arg)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| HayakuError::ExternalTool {
+            tool: lessmsi.display().to_string(),
+            message: format!("failed to launch lessmsi: {e}"),
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(HayakuError::ExternalTool {
+            tool: lessmsi.display().to_string(),
+            message: if detail.is_empty() {
+                format!("exited with {}", output.status)
+            } else {
+                format!("exited with {}: {detail}", output.status)
+            },
+        });
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_msiexec(archive_path: &Path, work_dir: &Path) -> Result<()> {
+    let status = std::process::Command::new("msiexec.exe")
+        .args([
+            "/a",
+            &archive_path.to_string_lossy(),
+            "/qn",
+            &format!("TARGETDIR={}", work_dir.display()),
+        ])
+        .stdin(std::process::Stdio::null())
+        .status()
+        .map_err(|e| HayakuError::ExternalTool {
+            tool: "msiexec.exe".into(),
+            message: e.to_string(),
+        })?;
+    if !status.success() {
+        return Err(HayakuError::ExternalTool {
+            tool: "msiexec.exe".into(),
+            message: format!("exited with {status}"),
+        });
+    }
+    // `msiexec /a` copies a duplicate of the `.msi` into `TARGETDIR`; clean it up safely.
+    if let Some(fname) = archive_path.file_name() {
+        let copied_msi = work_dir.join(fname);
+        if copied_msi.is_file() && copied_msi != archive_path {
+            let _ = fs::remove_file(&copied_msi);
+        }
+    }
+    Ok(())
+}
+
+fn extract_msi(
+    archive_path: &Path,
+    dest_dir: &Path,
+    extract_prefix: Option<&str>,
+    use_lessmsi: bool,
+    scoop_roots: &[PathBuf],
+) -> Result<()> {
     #[cfg(windows)]
     {
         let work_dir = if extract_prefix.is_some() {
@@ -624,32 +1099,36 @@ fn extract_msi(archive_path: &Path, dest_dir: &Path, extract_prefix: Option<&str
         };
         fs::create_dir_all(&work_dir).map_err(|e| HayakuError::io_path(&work_dir, e))?;
 
-        let status = std::process::Command::new("msiexec.exe")
-            .args([
-                "/a",
-                &archive_path.to_string_lossy(),
-                "/qn",
-                &format!("TARGETDIR={}", work_dir.display()),
-            ])
-            .stdin(std::process::Stdio::null())
-            .status()
-            .map_err(|e| {
-                if extract_prefix.is_some() {
-                    let _ = remove_dir_parallel_safe(&work_dir);
+        let lessmsi = find_scoop_helper(
+            scoop_roots,
+            &["apps/lessmsi/current/lessmsi.exe"],
+            &["lessmsi.exe"],
+        );
+
+        let extract_res = if use_lessmsi {
+            if let Some(ref tool) = lessmsi {
+                run_lessmsi(tool, archive_path, &work_dir)
+            } else {
+                run_msiexec(archive_path, &work_dir)
+            }
+        } else {
+            match run_msiexec(archive_path, &work_dir) {
+                Ok(()) => Ok(()),
+                Err(msi_err) => {
+                    if let Some(ref tool) = lessmsi {
+                        run_lessmsi(tool, archive_path, &work_dir).or(Err(msi_err))
+                    } else {
+                        Err(msi_err)
+                    }
                 }
-                HayakuError::ExternalTool {
-                    tool: "msiexec.exe".into(),
-                    message: e.to_string(),
-                }
-            })?;
-        if !status.success() {
+            }
+        };
+
+        if let Err(e) = extract_res {
             if extract_prefix.is_some() {
                 let _ = remove_dir_parallel_safe(&work_dir);
             }
-            return Err(HayakuError::ExternalTool {
-                tool: "msiexec.exe".into(),
-                message: format!("exited with {status}"),
-            });
+            return Err(e);
         }
 
         if let Some(prefix) = extract_prefix {
@@ -661,10 +1140,254 @@ fn extract_msi(archive_path: &Path, dest_dir: &Path, extract_prefix: Option<&str
     }
     #[cfg(not(windows))]
     {
-        let _ = (dest_dir, extract_prefix);
+        let _ = (dest_dir, extract_prefix, use_lessmsi, scoop_roots);
         Err(HayakuError::Extract {
             archive: archive_path.display().to_string(),
             message: "MSI extraction requires Windows msiexec.exe".into(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{Compression, GzBuilder};
+    use tempfile::TempDir;
+
+    fn build_tar_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, content) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, path, *content).unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    fn gzip_with_fname(payload: &[u8], fname: Option<&str>) -> Vec<u8> {
+        let mut b = GzBuilder::new();
+        if let Some(name) = fname {
+            b = b.filename(name);
+        }
+        let mut enc = b.write(Vec::new(), Compression::fast());
+        enc.write_all(payload).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn test_classify_archive_formats() {
+        assert_eq!(
+            classify_archive("tree-sitter-windows-x64.gz", false),
+            ArchiveFormat::SingleCompressed {
+                kind: SingleCompKind::Gz,
+                fallback_name: "tree-sitter-windows-x64",
+            }
+        );
+        assert_eq!(
+            classify_archive("PortableGit-2.47-64-bit.7z.exe", false),
+            ArchiveFormat::SevenZip
+        );
+        assert_eq!(
+            classify_archive("pkg.tar.lzma", false),
+            ArchiveFormat::TarCompressed(SingleCompKind::Lzma)
+        );
+        assert_eq!(
+            classify_archive("pkg.tlz", false),
+            ArchiveFormat::TarCompressed(SingleCompKind::Lzma)
+        );
+        assert_eq!(
+            classify_archive("pkg.tbz", false),
+            ArchiveFormat::TarCompressed(SingleCompKind::Bz2)
+        );
+        assert_eq!(
+            classify_archive("pkg.tb2", false),
+            ArchiveFormat::TarCompressed(SingleCompKind::Bz2)
+        );
+        assert_eq!(
+            classify_archive("pkg.tz2", false),
+            ArchiveFormat::TarCompressed(SingleCompKind::Bz2)
+        );
+        assert_eq!(
+            classify_archive("archive.rar", false),
+            ArchiveFormat::ExternalSevenZ
+        );
+        assert_eq!(
+            classify_archive("driver.cab", false),
+            ArchiveFormat::ExternalSevenZ
+        );
+        assert_eq!(
+            classify_archive("part.001", false),
+            ArchiveFormat::ExternalSevenZ
+        );
+        // Trailing underscore intentionally skips auto-extraction (Scoop convention `#/dl.zip_`)
+        assert_eq!(
+            classify_archive("dl.zip_", false),
+            ArchiveFormat::Standalone
+        );
+        assert_eq!(
+            classify_archive("tool.exe", false),
+            ArchiveFormat::Standalone
+        );
+        assert_eq!(
+            classify_archive("setup.exe", true),
+            ArchiveFormat::InnoSetup
+        );
+    }
+
+    #[test]
+    fn test_extract_gz_uses_rfc1952_fname_like_tree_sitter() {
+        let tmp = TempDir::new().unwrap();
+        let gz_path = tmp.path().join("tree-sitter-windows-x64.gz");
+        let dest = tmp.path().join("out");
+        let payload = b"MZ\x90\x00dummy-tree-sitter-binary";
+        fs::write(&gz_path, gzip_with_fname(payload, Some("tree-sitter.exe"))).unwrap();
+
+        extract_archive(
+            &gz_path,
+            "tree-sitter-windows-x64.gz",
+            &dest,
+            ExtractOptions {
+                extract_dir: None,
+                extract_to: None,
+                innosetup: false,
+                use_lessmsi: false,
+                scoop_roots: &[],
+            },
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(dest.join("tree-sitter.exe")).unwrap(), payload);
+        assert!(!dest.join("tree-sitter-windows-x64").exists());
+    }
+
+    #[test]
+    fn test_extract_gz_sanitizes_path_traversal_and_supports_multi_member() {
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("out");
+
+        // 1. Traversal FNAME strips directory prefix safely -> only basename "safe.exe"
+        let gz_prefixed = tmp.path().join("pkg.gz");
+        fs::write(
+            &gz_prefixed,
+            gzip_with_fname(b"ok-prefixed", Some("build/release/safe.exe")),
+        )
+        .unwrap();
+        extract_archive(
+            &gz_prefixed,
+            "pkg.gz",
+            &dest,
+            ExtractOptions {
+                extract_dir: None,
+                extract_to: None,
+                innosetup: false,
+                use_lessmsi: false,
+                scoop_roots: &[],
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(dest.join("safe.exe")).unwrap(), b"ok-prefixed");
+
+        // 2. Malicious FNAME ending in ".." falls back to stripped archive filename
+        let gz_bad = tmp.path().join("fallback.bin.gz");
+        fs::write(&gz_bad, gzip_with_fname(b"safe-fallback", Some("../../.."))).unwrap();
+        extract_archive(
+            &gz_bad,
+            "fallback.bin.gz",
+            &dest,
+            ExtractOptions {
+                extract_dir: None,
+                extract_to: None,
+                innosetup: false,
+                use_lessmsi: false,
+                scoop_roots: &[],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(dest.join("fallback.bin")).unwrap(),
+            b"safe-fallback"
+        );
+
+        // 3. Multi-member concatenated gzip stream preserves all members
+        let mut multi = gzip_with_fname(b"part1-", Some("joined.txt"));
+        multi.extend_from_slice(&gzip_with_fname(b"part2", None));
+        let gz_multi = tmp.path().join("multi.gz");
+        fs::write(&gz_multi, &multi).unwrap();
+        extract_archive(
+            &gz_multi,
+            "multi.gz",
+            &dest,
+            ExtractOptions {
+                extract_dir: None,
+                extract_to: None,
+                innosetup: false,
+                use_lessmsi: false,
+                scoop_roots: &[],
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(dest.join("joined.txt")).unwrap(), b"part1-part2");
+    }
+
+    #[test]
+    fn test_extract_gz_embedded_tar_and_misnamed_tgz() {
+        let tmp = TempDir::new().unwrap();
+        let tar_bytes = build_tar_bytes(&[("pkg-1.0/bin/tool.exe", b"tar-inner")]);
+
+        // 1. `.gz` with no FNAME wrapping a `.tar` stream (auto-detected via ustar header + checksum)
+        let gz_tar = tmp.path().join("dl.gz");
+        fs::write(&gz_tar, gzip_with_fname(&tar_bytes, None)).unwrap();
+        let dest1 = tmp.path().join("out1");
+        extract_archive(
+            &gz_tar,
+            "dl.gz",
+            &dest1,
+            ExtractOptions {
+                extract_dir: Some("pkg-1.0"),
+                extract_to: None,
+                innosetup: false,
+                use_lessmsi: false,
+                scoop_roots: &[],
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(dest1.join("bin/tool.exe")).unwrap(), b"tar-inner");
+
+        // 2. Uncompressed tar misnamed `.tgz` (Scoop #6144)
+        let misnamed = tmp.path().join("plain.tgz");
+        fs::write(&misnamed, &tar_bytes).unwrap();
+        let dest2 = tmp.path().join("out2");
+        extract_archive(
+            &misnamed,
+            "plain.tgz",
+            &dest2,
+            ExtractOptions {
+                extract_dir: Some("pkg-1.0"),
+                extract_to: None,
+                innosetup: false,
+                use_lessmsi: false,
+                scoop_roots: &[],
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(dest2.join("bin/tool.exe")).unwrap(), b"tar-inner");
+    }
+
+    #[test]
+    fn test_is_valid_tar_header_rejects_non_tar() {
+        let tar_bytes = build_tar_bytes(&[("hello.txt", b"world")]);
+        assert!(is_valid_tar_header(&tar_bytes[..TAR_BLOCK_SIZE]));
+
+        // Corrupt checksum
+        let mut bad = tar_bytes[..TAR_BLOCK_SIZE].to_vec();
+        bad[0] ^= 0xff;
+        assert!(!is_valid_tar_header(&bad));
+
+        // Non-tar binary with spoofed magic only
+        let mut fake = vec![0u8; TAR_BLOCK_SIZE];
+        fake[257..263].copy_from_slice(b"ustar\0");
+        assert!(!is_valid_tar_header(&fake));
     }
 }

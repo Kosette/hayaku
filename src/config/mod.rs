@@ -20,6 +20,8 @@ pub struct ScoopConfig {
     pub user_agent: Option<String>,
     /// Opt-in HDD-friendly mode: serializes disk I/O and forces single-stream sequential downloads.
     pub hdd_mode: Option<bool>,
+    /// Prefer `lessmsi` over `msiexec.exe` when extracting `.msi` installers (matches Scoop `use_lessmsi`).
+    pub use_lessmsi: Option<bool>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -104,6 +106,17 @@ impl ScoopPaths {
     /// Default parallel HTTP Range slices per large download (`1` in HDD mode to avoid NTFS VDL zero-fill).
     pub fn default_chunks(&self) -> usize {
         if self.hdd_mode { 1 } else { 4 }
+    }
+
+    /// Whether Scoop `use_lessmsi` (or legacy `msiextract_use_lessmsi`) is enabled in `config.json`.
+    pub fn use_lessmsi(&self) -> bool {
+        self.config.use_lessmsi.unwrap_or_else(|| {
+            self.config
+                .extra
+                .get("msiextract_use_lessmsi")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        })
     }
 
     pub fn from_root(root: PathBuf) -> Self {

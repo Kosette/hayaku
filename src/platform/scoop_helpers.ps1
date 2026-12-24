@@ -439,35 +439,43 @@ function Expand-7zipArchive {
         throw "Expand-7zipArchive: '7z.exe' not found. Install it with 'hk install 7zip'."
     }
 
+    $isCompressedTar = $Path -match '\.(tar\.(gz|xz|bz2|lzma|zst)|tgz|txz|tbz2?|tb2|tz2|tlz|tzst)$'
     $hasExtractDir = -not [string]::IsNullOrWhiteSpace($ExtractDir) -and $ExtractDir.Trim() -ne '.'
+    $tarStage = if ($isCompressedTar) {
+        Join-Path $DestinationPath ('.hk_tarstage_' + [guid]::NewGuid().ToString('N'))
+    } else {
+        $null
+    }
     $workDir = if ($hasExtractDir) {
         Join-Path $DestinationPath ('.hk_extract_' + [guid]::NewGuid().ToString('N'))
     } else {
         $DestinationPath
     }
     ensure $workDir | Out-Null
+    if ($tarStage) { ensure $tarStage | Out-Null }
 
     try {
-        $argList = [System.Collections.Generic.List[string]]::new()
-        [void]$argList.Add('x')
-        [void]$argList.Add($Path)
-        [void]$argList.Add("-o$workDir")
-        [void]$argList.Add('-y')
-        [void]$argList.Add('-bd')
-        switch ($Overwrite) {
-            'Skip'   { [void]$argList.Add('-aos') }
-            'Rename' { [void]$argList.Add('-aou') }
-            default  { [void]$argList.Add('-aoa') }
+        $overwriteFlag = switch ($Overwrite) {
+            'Skip'   { '-aos' }
+            'Rename' { '-aou' }
+            default  { '-aoa' }
         }
         $extra = @(_hk_split_args $Switches)
         $hasPwdSwitch = $false
         foreach ($sw in $extra) {
             if ($sw -like '-p*') { $hasPwdSwitch = $true }
-            [void]$argList.Add($sw)
         }
-        if (-not $hasPwdSwitch) {
-            [void]$argList.Add('-p')
-        }
+
+        $firstOutDir = if ($tarStage) { $tarStage } else { $workDir }
+        $argList = [System.Collections.Generic.List[string]]::new()
+        [void]$argList.Add('x')
+        [void]$argList.Add($Path)
+        [void]$argList.Add("-o$firstOutDir")
+        [void]$argList.Add('-y')
+        [void]$argList.Add('-bd')
+        [void]$argList.Add($overwriteFlag)
+        foreach ($sw in $extra) { [void]$argList.Add($sw) }
+        if (-not $hasPwdSwitch) { [void]$argList.Add('-p') }
 
         $out = & $sevenZ @argList 2>&1
         $code = $LASTEXITCODE
@@ -479,6 +487,36 @@ function Expand-7zipArchive {
             throw "Expand-7zipArchive: 7z exited with code $code extracting '$Path'. $detail"
         }
 
+        if ($tarStage) {
+            $stagedFiles = @(Get-ChildItem -LiteralPath $tarStage -File -Force)
+            $tarFile = $stagedFiles | Where-Object { $_.Extension -ieq '.tar' } | Select-Object -First 1
+            if (-not $tarFile -and $stagedFiles.Count -eq 1) {
+                $tarFile = $stagedFiles[0]
+            }
+            if ($tarFile) {
+                $tarArgs = [System.Collections.Generic.List[string]]::new()
+                [void]$tarArgs.Add('x')
+                [void]$tarArgs.Add($tarFile.FullName)
+                [void]$tarArgs.Add("-o$workDir")
+                [void]$tarArgs.Add('-y')
+                [void]$tarArgs.Add('-bd')
+                [void]$tarArgs.Add($overwriteFlag)
+                [void]$tarArgs.Add('-p')
+                $out2 = & $sevenZ @tarArgs 2>&1
+                $code2 = $LASTEXITCODE
+                if ($LogPath) {
+                    $out2 | Out-File -LiteralPath $LogPath -Encoding UTF8 -Append
+                }
+                if ($code2 -ne 0) {
+                    $detail2 = ($out2 | Out-String).Trim()
+                    throw "Expand-7zipArchive: 7z exited with code $code2 extracting inner tar '$($tarFile.Name)'. $detail2"
+                }
+            } else {
+                # Archive was already unpacked directly (e.g. uncompressed tar misnamed .tgz)
+                movedir $tarStage $workDir
+            }
+        }
+
         if ($hasExtractDir) {
             $sub = _hk_safe_subdir $workDir $ExtractDir
             if (-not (Test-Path -LiteralPath $sub -PathType Container)) {
@@ -487,6 +525,9 @@ function Expand-7zipArchive {
             movedir $sub $DestinationPath
         }
     } finally {
+        if ($tarStage -and (Test-Path -LiteralPath $tarStage)) {
+            Remove-Item -LiteralPath $tarStage -Force -Recurse -ErrorAction SilentlyContinue
+        }
         if ($hasExtractDir -and (Test-Path -LiteralPath $workDir)) {
             Remove-Item -LiteralPath $workDir -Force -Recurse -ErrorAction SilentlyContinue
         }

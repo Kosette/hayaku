@@ -371,6 +371,17 @@ pub fn build_gz(content: &[u8]) -> (Vec<u8>, String) {
     (bytes, hash)
 }
 
+/// Build an in-memory single-file `.gz` stream with an RFC 1952 `FNAME` header.
+pub fn build_gz_with_fname(content: &[u8], fname: &str) -> (Vec<u8>, String) {
+    let mut enc = flate2::GzBuilder::new()
+        .filename(fname)
+        .write(Vec::new(), Compression::fast());
+    enc.write_all(content).unwrap();
+    let bytes = enc.finish().unwrap();
+    let hash = sha256_hex(&bytes);
+    (bytes, hash)
+}
+
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);

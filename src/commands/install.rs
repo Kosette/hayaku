@@ -636,7 +636,8 @@ async fn stage_extract(
     let downloaded_clone = downloaded_files.to_vec();
     let no_cache = ctx.opts.no_cache;
     let innosetup = node.resolved.innosetup;
-    let shim_dirs = vec![ctx.paths.shims_dir(false), ctx.paths.shims_dir(true)];
+    let use_lessmsi = ctx.paths.use_lessmsi();
+    let scoop_roots = vec![ctx.paths.root.clone(), ctx.paths.global_root.clone()];
 
     let extract_res = tokio::task::spawn_blocking(move || -> Result<()> {
         cleanup_stale_temp_entries(&app_dir_c, STALE_TEMP_AGE);
@@ -651,7 +652,8 @@ async fn stage_extract(
                     extract_dir: item.extract_dir.as_deref(),
                     extract_to: item.extract_to.as_deref(),
                     innosetup,
-                    shim_dirs: &shim_dirs,
+                    use_lessmsi,
+                    scoop_roots: &scoop_roots,
                 },
             )?;
             if no_cache && !item.fetch_url.starts_with("file://") {
