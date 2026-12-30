@@ -962,12 +962,7 @@ fn move_extracted_subdir(
         });
     };
 
-    for entry in fs::read_dir(&src_sub).map_err(|e| HayakuError::io_path(&src_sub, e))? {
-        let entry = entry?;
-        let target = dest_dir.join(entry.file_name());
-        merge_move_entry(&entry.path(), &target)?;
-    }
-    Ok(())
+    move_dir_children(&src_sub, dest_dir)
 }
 
 /// Resolve a relative multi-segment directory path under `base` using ASCII case-insensitive matching.
@@ -1020,6 +1015,122 @@ fn merge_move_entry(src: &Path, dst: &Path) -> Result<()> {
     }
 }
 
+/// Move all direct children of `src_dir` into `dest_dir`, merging subdirectories safely.
+fn move_dir_children(src_dir: &Path, dest_dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(src_dir).map_err(|e| HayakuError::io_path(src_dir, e))? {
+        let entry = entry?;
+        let target = dest_dir.join(entry.file_name());
+        merge_move_entry(&entry.path(), &target)?;
+    }
+    Ok(())
+}
+
+/// Unwrap `lessmsi`'s top-level `SourceDir\` wrapper directory if present (matching Scoop's
+/// `Expand-MsiArchive` behavior so manifests with `extract_dir` like `7zip`'s `Files\7-Zip`
+/// resolve identically under both `lessmsi` and `msiexec /a`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn unwrap_lessmsi_sourcedir(work_dir: &Path) -> Result<()> {
+    let Some(source_dir) = find_subdir_ci(work_dir, "SourceDir") else {
+        return Ok(());
+    };
+    if crate::platform::is_link(&source_dir) {
+        return Err(HayakuError::Extract {
+            archive: work_dir.display().to_string(),
+            message: "refusing to unwrap symlinked/junctioned lessmsi SourceDir".into(),
+        });
+    }
+    move_dir_children(&source_dir, work_dir)?;
+    let _ = fs::remove_dir(&source_dir);
+    Ok(())
+}
+
+/// Strip Windows verbatim path prefixes (`\\?\` / `\\?\UNC\`) that `msiexec.exe` rejects.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Validate and format the exact `msiexec.exe` raw command line (`/a "<msi>" /qn TARGETDIR="<dir>"`).
+///
+/// `msiexec.exe` uses a non-standard property parser that requires `TARGETDIR="<path>"` (quotes
+/// around the value only, NOT `"TARGETDIR=<path>"`) and fails on trailing backslashes inside
+/// quotes (`\"`) or `\\?\` verbatim prefixes. Rejecting quotes and control characters prevents
+/// command-line argument injection through `CommandExt::raw_arg`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn format_msiexec_raw_args(msi_path: &Path, work_dir: &Path) -> Result<String> {
+    let clean_arg = |p: &Path, label: &str| -> Result<String> {
+        let raw = p.to_string_lossy();
+        let stripped = strip_windows_verbatim_prefix(&raw);
+        let trimmed = stripped.trim_end_matches(['\\', '/']);
+        if trimmed.is_empty() || trimmed.ends_with(':') {
+            return Err(HayakuError::Extract {
+                archive: msi_path.display().to_string(),
+                message: format!("invalid {label} path for msiexec: '{raw}'"),
+            });
+        }
+        if trimmed.contains('"') || trimmed.chars().any(|c| c.is_control()) {
+            return Err(HayakuError::Extract {
+                archive: msi_path.display().to_string(),
+                message: format!("unsafe characters in {label} path for msiexec: '{raw}'"),
+            });
+        }
+        Ok(trimmed.to_string())
+    };
+
+    let msi_clean = clean_arg(msi_path, "MSI archive")?;
+    let dir_clean = clean_arg(work_dir, "TARGETDIR")?;
+    Ok(format!(r#"/a "{msi_clean}" /qn TARGETDIR="{dir_clean}""#))
+}
+
+/// Returns `true` when `msiexec.exe /a` should receive a clean short temporary filename instead of
+/// the Scoop cache path (which contains `#` separators or may exceed conservative path lengths).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn needs_msi_short_staging(path: &Path) -> bool {
+    !path.is_absolute()
+        || path.to_string_lossy().len() > 180
+        || path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.contains('#'))
+}
+
+#[cfg(windows)]
+struct StagingDirGuard(PathBuf);
+
+#[cfg(windows)]
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            let _ = remove_dir_parallel_safe(&self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn resolve_abs_path(p: &Path) -> Result<PathBuf> {
+    if p.is_absolute() {
+        Ok(p.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()
+            .map_err(|e| HayakuError::io_path(p, e))?
+            .join(p))
+    }
+}
+
+/// Global lock serializing `msiexec.exe` calls within this process so concurrent updates (`hk update *`)
+/// never collide on Windows Installer's single-transaction limit (`ERROR_INSTALL_ALREADY_RUNNING = 1618`).
+#[cfg(windows)]
+static MSIEXEC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+const ERROR_INSTALL_ALREADY_RUNNING: i32 = 1618;
+
 #[cfg(windows)]
 fn run_lessmsi(lessmsi: &Path, archive_path: &Path, work_dir: &Path) -> Result<()> {
     let mut dest_arg = work_dir.to_string_lossy().into_owned();
@@ -1049,34 +1160,67 @@ fn run_lessmsi(lessmsi: &Path, archive_path: &Path, work_dir: &Path) -> Result<(
             },
         });
     }
-    Ok(())
+    unwrap_lessmsi_sourcedir(work_dir)
 }
 
 #[cfg(windows)]
 fn run_msiexec(archive_path: &Path, work_dir: &Path) -> Result<()> {
-    let status = std::process::Command::new("msiexec.exe")
-        .args([
-            "/a",
-            &archive_path.to_string_lossy(),
-            "/qn",
-            &format!("TARGETDIR={}", work_dir.display()),
-        ])
-        .stdin(std::process::Stdio::null())
-        .status()
-        .map_err(|e| HayakuError::ExternalTool {
-            tool: "msiexec.exe".into(),
-            message: e.to_string(),
-        })?;
+    use std::os::windows::process::CommandExt;
+
+    let abs_work = resolve_abs_path(work_dir)?;
+    let _msi_stage_guard: Option<StagingDirGuard>;
+    let effective_msi = if needs_msi_short_staging(archive_path) {
+        let tmp_dir = std::env::temp_dir().join(format!("hk-msi-{}", unique_temp_suffix()));
+        fs::create_dir_all(&tmp_dir).map_err(|e| HayakuError::io_path(&tmp_dir, e))?;
+        let guard = StagingDirGuard(tmp_dir.clone());
+        let staged = tmp_dir.join("pkg.msi");
+        if fs::hard_link(archive_path, &staged).is_err() {
+            fs::copy(archive_path, &staged).map_err(|e| HayakuError::io_path(&staged, e))?;
+        }
+        _msi_stage_guard = Some(guard);
+        resolve_abs_path(&staged)?
+    } else {
+        _msi_stage_guard = None;
+        resolve_abs_path(archive_path)?
+    };
+
+    let raw_args = format_msiexec_raw_args(&effective_msi, &abs_work)?;
+
+    let _msi_lock = MSIEXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last_status = None;
+    for attempt in 0..=3 {
+        let status = std::process::Command::new("msiexec.exe")
+            .raw_arg(&raw_args)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .map_err(|e| HayakuError::ExternalTool {
+                tool: "msiexec.exe".into(),
+                message: e.to_string(),
+            })?;
+        if status.success() {
+            last_status = Some(status);
+            break;
+        }
+        if status.code() == Some(ERROR_INSTALL_ALREADY_RUNNING) && attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            continue;
+        }
+        last_status = Some(status);
+        break;
+    }
+
+    let status = last_status.expect("msiexec loop ran at least once");
     if !status.success() {
         return Err(HayakuError::ExternalTool {
             tool: "msiexec.exe".into(),
             message: format!("exited with {status}"),
         });
     }
+
     // `msiexec /a` copies a duplicate of the `.msi` into `TARGETDIR`; clean it up safely.
-    if let Some(fname) = archive_path.file_name() {
-        let copied_msi = work_dir.join(fname);
-        if copied_msi.is_file() && copied_msi != archive_path {
+    if let Some(fname) = effective_msi.file_name() {
+        let copied_msi = abs_work.join(fname);
+        if copied_msi.is_file() && copied_msi != effective_msi && copied_msi != archive_path {
             let _ = fs::remove_file(&copied_msi);
         }
     }
@@ -1092,12 +1236,13 @@ fn extract_msi(
 ) -> Result<()> {
     #[cfg(windows)]
     {
-        let work_dir = if extract_prefix.is_some() {
-            dest_dir.join(format!(".extract_staging.{}", unique_temp_suffix()))
-        } else {
-            dest_dir.to_path_buf()
-        };
+        // Always stage MSI extraction in an isolated directory under `dest_dir` so:
+        // - `lessmsi`'s `SourceDir\` unwrap never touches pre-existing files in `dest_dir`,
+        // - `msiexec` -> `lessmsi` fallback starts from a clean directory, and
+        // - `msiexec /a`'s duplicate `.msi` copy is strictly contained inside staging.
+        let work_dir = dest_dir.join(format!(".extract_staging.{}", unique_temp_suffix()));
         fs::create_dir_all(&work_dir).map_err(|e| HayakuError::io_path(&work_dir, e))?;
+        let _work_guard = StagingDirGuard(work_dir.clone());
 
         let lessmsi = find_scoop_helper(
             scoop_roots,
@@ -1116,6 +1261,9 @@ fn extract_msi(
                 Ok(()) => Ok(()),
                 Err(msi_err) => {
                     if let Some(ref tool) = lessmsi {
+                        let _ = remove_dir_parallel_safe(&work_dir);
+                        fs::create_dir_all(&work_dir)
+                            .map_err(|e| HayakuError::io_path(&work_dir, e))?;
                         run_lessmsi(tool, archive_path, &work_dir).or(Err(msi_err))
                     } else {
                         Err(msi_err)
@@ -1124,17 +1272,12 @@ fn extract_msi(
             }
         };
 
-        if let Err(e) = extract_res {
-            if extract_prefix.is_some() {
-                let _ = remove_dir_parallel_safe(&work_dir);
-            }
-            return Err(e);
-        }
+        extract_res?;
 
         if let Some(prefix) = extract_prefix {
-            let res = move_extracted_subdir(&work_dir, dest_dir, prefix, archive_path);
-            let _ = remove_dir_parallel_safe(&work_dir);
-            res?;
+            move_extracted_subdir(&work_dir, dest_dir, prefix, archive_path)?;
+        } else {
+            move_dir_children(&work_dir, dest_dir)?;
         }
         Ok(())
     }
@@ -1389,5 +1532,102 @@ mod tests {
         let mut fake = vec![0u8; TAR_BLOCK_SIZE];
         fake[257..263].copy_from_slice(b"ustar\0");
         assert!(!is_valid_tar_header(&fake));
+    }
+
+    #[test]
+    fn test_unwrap_lessmsi_sourcedir_and_extract_dir() {
+        let tmp = TempDir::new().unwrap();
+        let stage = tmp.path().join("stage");
+        let dest = tmp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+
+        // Simulate `lessmsi x 7z2606-x64.msi stage\` creating `stage/SourceDir/Files/7-Zip/...`
+        let seven_zip_dir = stage.join("SourceDir").join("Files").join("7-Zip");
+        fs::create_dir_all(&seven_zip_dir).unwrap();
+        fs::write(seven_zip_dir.join("7z.exe"), b"7z-bin").unwrap();
+        fs::write(seven_zip_dir.join("7-zip.chm"), b"help").unwrap();
+
+        unwrap_lessmsi_sourcedir(&stage).unwrap();
+        assert!(!stage.join("SourceDir").exists());
+        assert!(stage.join("Files").join("7-Zip").join("7z.exe").is_file());
+
+        // Idempotent when SourceDir is absent
+        unwrap_lessmsi_sourcedir(&stage).unwrap();
+
+        // `extract_dir: "Files\\7-Zip"` (normalized to `Files/7-Zip`) resolves cleanly into `dest`
+        let prefix = normalize_extract_prefix(Some(r"Files\7-Zip")).unwrap();
+        move_extracted_subdir(&stage, &dest, &prefix, Path::new("7z2606-x64.msi")).unwrap();
+        assert_eq!(fs::read(dest.join("7z.exe")).unwrap(), b"7z-bin");
+        assert_eq!(fs::read(dest.join("7-zip.chm")).unwrap(), b"help");
+
+        // Security boundary: refuse to unwrap a symlinked/junctioned `SourceDir`
+        let evil_stage = tmp.path().join("evil_stage");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&evil_stage).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"keep").unwrap();
+        crate::platform::create_dir_link(&evil_stage.join("SourceDir"), &outside).unwrap();
+        assert!(unwrap_lessmsi_sourcedir(&evil_stage).is_err());
+        assert!(outside.join("secret.txt").is_file());
+    }
+
+    #[test]
+    fn test_format_msiexec_raw_args_quoting_and_security() {
+        // Spaces in paths must produce `TARGETDIR="<path>"`, NOT `"TARGETDIR=<path>"`
+        let args = format_msiexec_raw_args(
+            Path::new(r"\\?\C:\Users\First Last\Temp\pkg.msi"),
+            Path::new(r"\\?\C:\Users\First Last\scoop\apps\7zip\.staging\"),
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            r#"/a "C:\Users\First Last\Temp\pkg.msi" /qn TARGETDIR="C:\Users\First Last\scoop\apps\7zip\.staging""#
+        );
+
+        // UNC verbatim prefix `\\?\UNC\server\share` -> `\\server\share`
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\fileserver\scoop\pkg.msi"),
+            r"\\fileserver\scoop\pkg.msi"
+        );
+
+        // Security boundaries: reject quote injection, newlines, NUL, empty, or bare drive root
+        assert!(
+            format_msiexec_raw_args(
+                Path::new(r#"C:\ok\pkg.msi" /i evil"#),
+                Path::new(r"C:\ok\dir")
+            )
+            .is_err()
+        );
+        assert!(
+            format_msiexec_raw_args(Path::new(r"C:\ok\pkg.msi"), Path::new("C:\\ok\\dir\n/x"))
+                .is_err()
+        );
+        assert!(
+            format_msiexec_raw_args(Path::new(r"C:\ok\pkg.msi"), Path::new("C:\\ok\\dir\0"))
+                .is_err()
+        );
+        assert!(format_msiexec_raw_args(Path::new(r"C:\ok\pkg.msi"), Path::new(r"C:\")).is_err());
+        assert!(format_msiexec_raw_args(Path::new(""), Path::new(r"C:\ok\dir")).is_err());
+    }
+
+    #[test]
+    fn test_needs_msi_short_staging() {
+        let abs_root = if cfg!(windows) { r"C:\scoop" } else { "/scoop" };
+        // Scoop cache filename with `#` must trigger short staging
+        assert!(needs_msi_short_staging(&PathBuf::from(format!(
+            "{abs_root}/cache/7zip#26.06#https_github.com_ip7z_7zip.msi"
+        ))));
+        // Relative path must trigger short staging
+        assert!(needs_msi_short_staging(Path::new("cache/pkg.msi")));
+        // Very long path (>180 chars) must trigger short staging
+        let long_path = format!("{abs_root}/{}/pkg.msi", "a".repeat(185));
+        assert!(needs_msi_short_staging(Path::new(&long_path)));
+        // Short clean absolute path does not need staging
+        let clean_abs = if cfg!(windows) {
+            Path::new(r"C:\tmp\clean\pkg.msi")
+        } else {
+            Path::new("/tmp/clean/pkg.msi")
+        };
+        assert!(!needs_msi_short_staging(clean_abs));
     }
 }

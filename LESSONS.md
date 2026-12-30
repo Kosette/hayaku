@@ -63,6 +63,9 @@ A concise reference of real pitfalls, Windows-specific traps, and non-negotiable
   - Single-file `.gz` archives (e.g., `tree-sitter-windows-x64.gz`) often rely on the RFC 1952 GZIP `FNAME` header (`tree-sitter.exe`) rather than stripping `.gz`. Always decode with `flate2::bufread::MultiGzDecoder`, read `header().filename()` (taking only a `validate_path_segment`-validated basename), and fall back to stripping `.gz` only when `FNAME` is absent or unsafe.
   - Peek the first 512 bytes of single-file decompressed streams (`.gz`/`.xz`/`.lzma`/`.bz2`/`.zst`) for a valid `ustar` tar header + checksum so compressed tarballs renamed via `#/dl.gz` (or misnamed uncompressed `.tgz`) unpack directly without leaving raw `.tar` files behind.
   - Route `.7z.exe`, `.rar`, `.cab`, `.lzh`/`.lha`, `.iso`, `.wim`, `.001`, and `ZipError::UnsupportedArchive` (Deflate64/LZMA/Zstd ZIPs) to external `7z` via Scoop's `apps/<helper>/current/` → `shims/` → `PATH` lookup, and emit an explicit warning when a relative `bin` shim target does not exist on disk.
+  - **Windows `.msi` extraction (`msiexec` & `lessmsi`)**:
+    - `lessmsi x` always wraps output in a top-level `SourceDir\` directory; always unwrap non-reparse `SourceDir\` in an isolated staging dir so `extract_dir` (e.g., `7zip`'s `Files\7-Zip`) resolves identically to `msiexec /a`.
+    - `msiexec.exe /a` requires `TARGETDIR="<abs_path>"` (quotes around the value only, NO `\\?\` prefix, NO trailing backslash), rejects `#`/long/junctioned paths with Error 1619 (stage to a short temp `pkg.msi` via hard-link/copy), and enforces a global single-transaction limit (`ERROR_INSTALL_ALREADY_RUNNING = 1618` -> serialize with `MSIEXEC_LOCK` + retry on 1618, and always reject `"` / control chars before `CommandExt::raw_arg`).
 
 ## 8. Cross-Platform Packaging & Cargo Rebuild Gotcha
 

@@ -673,11 +673,7 @@ function Expand-MsiArchive {
     ensure $DestinationPath | Out-Null
 
     $hasExtractDir = -not [string]::IsNullOrWhiteSpace($ExtractDir) -and $ExtractDir.Trim() -ne '.'
-    $workDir = if ($hasExtractDir) {
-        Join-Path $DestinationPath ('.hk_extract_' + [guid]::NewGuid().ToString('N'))
-    } else {
-        $DestinationPath
-    }
+    $workDir = Join-Path $DestinationPath ('.hk_extract_' + [guid]::NewGuid().ToString('N'))
     ensure $workDir | Out-Null
 
     try {
@@ -694,12 +690,21 @@ function Expand-MsiArchive {
             if ($code -ne 0) {
                 throw "Expand-MsiArchive: lessmsi exited with code $code extracting '$Path'."
             }
+            $sourceDir = Join-Path $workDir 'SourceDir'
+            if (Test-Path -LiteralPath $sourceDir -PathType Container) {
+                $sdItem = Get-Item -LiteralPath $sourceDir -Force
+                if (-not ($sdItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                    movedir $sourceDir $workDir
+                }
+            }
         } else {
+            $fullMsi = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+            $fullWork = [System.IO.Path]::GetFullPath($workDir).TrimEnd('\')
             $msiArgs = [System.Collections.Generic.List[string]]::new()
             [void]$msiArgs.Add('/a')
-            [void]$msiArgs.Add("`"$Path`"")
+            [void]$msiArgs.Add("`"$fullMsi`"")
             [void]$msiArgs.Add('/qn')
-            [void]$msiArgs.Add("TARGETDIR=`"$workDir`"")
+            [void]$msiArgs.Add("TARGETDIR=`"$fullWork`"")
             foreach ($sw in @(_hk_split_args $Switches)) { [void]$msiArgs.Add($sw) }
             if ($LogPath) {
                 [void]$msiArgs.Add('/l*v')
@@ -709,6 +714,10 @@ function Expand-MsiArchive {
             if ($proc.ExitCode -ne 0) {
                 throw "Expand-MsiArchive: msiexec exited with code $($proc.ExitCode) extracting '$Path'."
             }
+            $copiedMsi = Join-Path $workDir ([System.IO.Path]::GetFileName($fullMsi))
+            if ((Test-Path -LiteralPath $copiedMsi -PathType Leaf) -and ($copiedMsi -ine $fullMsi)) {
+                Remove-Item -LiteralPath $copiedMsi -Force -ErrorAction SilentlyContinue
+            }
         }
 
         if ($hasExtractDir) {
@@ -717,9 +726,11 @@ function Expand-MsiArchive {
                 throw "Expand-MsiArchive: ExtractDir '$ExtractDir' not found in '$Path'."
             }
             movedir $sub $DestinationPath
+        } else {
+            movedir $workDir $DestinationPath
         }
     } finally {
-        if ($hasExtractDir -and (Test-Path -LiteralPath $workDir)) {
+        if (Test-Path -LiteralPath $workDir) {
             Remove-Item -LiteralPath $workDir -Force -Recurse -ErrorAction SilentlyContinue
         }
     }
