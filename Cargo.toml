@@ -1,6 +1,6 @@
 [package]
 name = "hayaku"
-version = "0.1.4"
+version = "0.2.0"
 edition = "2024"
 description = "Blazing-fast, non-blocking pure-Rust native replacement for Scoop"
 license = "MIT"
@@ -44,7 +44,7 @@ hex = "0.4"
 zip = { version = "9.10", default-features = false, features = [
   "deflate-flate2-zlib-rs",
 ] }
-flate2 = { version = "1.1", default-features = false, features = [
+flate2 = { version = "1.2", default-features = false, features = [
   "rust_backend",
 ] }
 tar = "0.4"

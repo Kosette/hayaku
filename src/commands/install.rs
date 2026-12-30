@@ -535,7 +535,7 @@ async fn install_single_node(
             "'{}' ({}) was {} successfully!",
             node.name, node.resolved.version, verb
         );
-        ctx.mp.println(ui::style_green(&msg)).ok();
+        ctx.mp.suspend(|| println!("{}", ui::style_green(&msg)));
     }
 
     Ok(Some(NodeOutput {

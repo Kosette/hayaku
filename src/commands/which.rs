@@ -101,21 +101,8 @@ fn resolve_in_shims(shims_dir: &Path, command: &str) -> Option<PathBuf> {
     // Check platform-specific shim files
     #[cfg(windows)]
     {
-        for ext in ["exe", "cmd", "bat", "ps1"] {
-            let p = shims_dir.join(format!("{stem}.{ext}"));
-            if p.is_file() {
-                if ext == "ps1"
-                    && let Some(target) = parse_ps1_shim_target(&p)
-                {
-                    return Some(target);
-                }
-                if (ext == "cmd" || ext == "bat")
-                    && let Some(target) = parse_cmd_shim_target(&p)
-                {
-                    return Some(target);
-                }
-                return Some(p);
-            }
+        if let Some(target) = resolve_windows_shim_files(shims_dir, stem) {
+            return Some(target);
         }
     }
 
@@ -132,6 +119,33 @@ fn resolve_in_shims(shims_dir: &Path, command: &str) -> Option<PathBuf> {
         }
     }
 
+    None
+}
+
+/// Resolve Windows shim wrapper files under `shims_dir`: unwrap `.ps1` targets before `.cmd`/`.bat`
+/// wrappers (since `.ps1` shims always create a sibling `.cmd` launcher), then fall back to raw shim files.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_windows_shim_files(shims_dir: &Path, stem: &str) -> Option<PathBuf> {
+    let ps1 = shims_dir.join(format!("{stem}.ps1"));
+    if ps1.is_file()
+        && let Some(target) = parse_ps1_shim_target(&ps1)
+    {
+        return Some(target);
+    }
+    for ext in ["cmd", "bat"] {
+        let p = shims_dir.join(format!("{stem}.{ext}"));
+        if p.is_file()
+            && let Some(target) = parse_cmd_shim_target(&p)
+        {
+            return Some(target);
+        }
+    }
+    for ext in ["exe", "cmd", "bat", "ps1"] {
+        let p = shims_dir.join(format!("{stem}.{ext}"));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
     None
 }
 
@@ -186,14 +200,14 @@ fn parse_ps1_shim_line(line: &str) -> Option<PathBuf> {
     None
 }
 
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 fn parse_ps1_shim_target(path: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(path).ok()?;
     let line = text.lines().find(|l| !l.trim().is_empty())?;
     parse_ps1_shim_line(line)
 }
 
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 fn parse_cmd_shim_target(path: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(path).ok()?;
     let line = text
@@ -203,7 +217,7 @@ fn parse_cmd_shim_target(path: &Path) -> Option<PathBuf> {
     let rest = line.strip_prefix("@\"")?;
     let end = rest.find('"')?;
     let target = &rest[..end];
-    (!target.is_empty()).then(|| PathBuf::from(target))
+    (!target.is_empty()).then(|| PathBuf::from(target.replace("%%", "%")))
 }
 
 #[cfg(not(windows))]
@@ -300,5 +314,41 @@ mod tests {
         );
         assert_eq!(parse_ps1_shim_line("& '' @args"), None);
         assert_eq!(parse_ps1_shim_line("not a shim"), None);
+    }
+
+    #[test]
+    fn test_resolve_windows_shim_files_unwraps_ps1_with_sibling_cmd_launcher() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let shims = tmp.path();
+
+        // `.ps1` shim creates BOTH `safeps.ps1` and `safeps.cmd` (PowerShell launcher)
+        fs::write(
+            shims.join("safeps.ps1"),
+            "& 'C:\\Temp\\O''Brien scoop\\apps\\demo\\current\\echo_ps.ps1' '--flag' @args\n",
+        )
+        .unwrap();
+        fs::write(
+            shims.join("safeps.cmd"),
+            "@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"C:\\Temp\\O'Brien scoop\\shims\\safeps.ps1\" %*\r\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_windows_shim_files(shims, "safeps"),
+            Some(PathBuf::from(
+                r"C:\Temp\O'Brien scoop\apps\demo\current\echo_ps.ps1"
+            ))
+        );
+
+        // `.cmd` shim unwraps `@"<target>"` and unescapes `%%` -> `%`
+        fs::write(
+            shims.join("safecmd.cmd"),
+            "@\"C:\\Temp\\100%%ok\\echo_cmd.cmd\" \"a&b\" %*\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_windows_shim_files(shims, "safecmd"),
+            Some(PathBuf::from(r"C:\Temp\100%ok\echo_cmd.cmd"))
+        );
     }
 }
