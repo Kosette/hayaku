@@ -54,11 +54,6 @@ pub fn color_enabled() -> bool {
 }
 
 #[inline]
-pub fn is_stdout_tty() -> bool {
-    io::stdout().is_terminal()
-}
-
-#[inline]
 pub fn is_stderr_tty() -> bool {
     io::stderr().is_terminal()
 }

@@ -144,12 +144,9 @@ pub(crate) fn remove_cache_for_apps(
             continue;
         }
         let Ok(_lock) = AppLock::try_acquire(paths, &app_key) else {
-            eprintln!(
-                "{}",
-                ui::style_yellow(&format!(
-                    "WARN  Skipping cached files for locked app '{app_key}'."
-                ))
-            );
+            ui::warn(&format!(
+                "Skipping cached files for locked app '{app_key}'."
+            ));
             continue;
         };
 
@@ -160,13 +157,10 @@ pub(crate) fn remove_cache_for_apps(
                     freed = freed.saturating_add(entry.size_bytes);
                 }
                 Err(e) => {
-                    eprintln!(
-                        "{}",
-                        ui::style_yellow(&format!(
-                            "WARN  Failed to remove cached file '{}': {e}",
-                            entry.file
-                        ))
-                    );
+                    ui::warn(&format!(
+                        "Failed to remove cached file '{}': {e}",
+                        entry.file
+                    ));
                 }
             }
         }

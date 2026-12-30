@@ -85,7 +85,7 @@ fn resolve_command(paths: &ScoopPaths, command: &str) -> Option<PathBuf> {
 }
 
 fn resolve_in_shims(shims_dir: &Path, command: &str) -> Option<PathBuf> {
-    if !shims_dir.is_dir() {
+    if !shims_dir.is_dir() || command == "." || command == ".." {
         return None;
     }
 
@@ -137,8 +137,11 @@ fn resolve_in_shims(shims_dir: &Path, command: &str) -> Option<PathBuf> {
 
 fn strip_exec_ext(cmd: &str) -> &str {
     for ext in [".exe", ".cmd", ".bat", ".ps1", ".com", ".shim"] {
-        if cmd.len() > ext.len() && cmd[cmd.len() - ext.len()..].eq_ignore_ascii_case(ext) {
-            return &cmd[..cmd.len() - ext.len()];
+        if cmd.len() > ext.len() {
+            let start = cmd.len() - ext.len();
+            if cmd.is_char_boundary(start) && cmd[start..].eq_ignore_ascii_case(ext) {
+                return &cmd[..start];
+            }
         }
     }
     cmd
@@ -162,14 +165,32 @@ fn parse_dot_shim_target(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Parse `& '<target>' ...` from a Scoop/hayaku `.ps1` shim, properly unescaping PowerShell `''` quotes.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_ps1_shim_line(line: &str) -> Option<PathBuf> {
+    let rest = line.trim().strip_prefix("& '")?;
+    let mut out = String::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            if chars.peek() == Some(&'\'') {
+                chars.next();
+                out.push('\'');
+            } else {
+                return (!out.is_empty()).then(|| PathBuf::from(out));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 fn parse_ps1_shim_target(path: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(path).ok()?;
-    let line = text.lines().find(|l| !l.trim().is_empty())?.trim();
-    let rest = line.strip_prefix("& '")?;
-    let end = rest.find('\'')?;
-    let target = rest[..end].replace("''", "'");
-    (!target.is_empty()).then(|| PathBuf::from(target))
+    let line = text.lines().find(|l| !l.trim().is_empty())?;
+    parse_ps1_shim_line(line)
 }
 
 #[cfg(windows)]
@@ -246,5 +267,38 @@ fn is_runnable_file(path: &Path) -> bool {
     #[cfg(not(unix))]
     {
         meta.is_file()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_strip_exec_ext_utf8_and_parse_ps1_shim_line() {
+        // Multi-byte UTF-8 inputs must never panic on byte-index slicing
+        assert_eq!(strip_exec_ext("中文a"), "中文a");
+        assert_eq!(strip_exec_ext("测试.exe"), "测试");
+        assert_eq!(strip_exec_ext("a中.CMD"), "a中");
+        assert_eq!(strip_exec_ext("工具.ps1"), "工具");
+        assert_eq!(strip_exec_ext("日本語"), "日本語");
+        assert_eq!(strip_exec_ext("git.EXE"), "git");
+        assert_eq!(strip_exec_ext(".exe"), ".exe");
+
+        // PowerShell `''` single-quote unescaping in `.ps1` shims
+        assert_eq!(
+            parse_ps1_shim_line(
+                "& 'C:\\Users\\O''Brien\\scoop\\apps\\demo\\current\\run.ps1' '--flag' @args"
+            ),
+            Some(PathBuf::from(
+                r"C:\Users\O'Brien\scoop\apps\demo\current\run.ps1"
+            ))
+        );
+        assert_eq!(
+            parse_ps1_shim_line("& 'C:\\tools\\app.ps1' @args"),
+            Some(PathBuf::from(r"C:\tools\app.ps1"))
+        );
+        assert_eq!(parse_ps1_shim_line("& '' @args"), None);
+        assert_eq!(parse_ps1_shim_line("not a shim"), None);
     }
 }

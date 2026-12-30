@@ -1494,3 +1494,156 @@ async fn test_gz_fname_tree_sitter_and_missing_shim_warning() {
         "expected missing-shim warning on stderr, got: {warn_stderr}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_dag_update_both_dependent_and_dependency_and_security_boundaries() {
+    let env = MockScoopEnv::new();
+
+    let (zeta_v1, zeta_v1_hash) = build_zip(&[("zeta.sh", b"#!/bin/sh\necho zeta-v1\n", 0o755)]);
+    let (zeta_v2, zeta_v2_hash) = build_zip(&[("zeta.sh", b"#!/bin/sh\necho zeta-v2\n", 0o755)]);
+    let (alpha_v1, alpha_v1_hash) =
+        build_zip(&[("alpha.sh", b"#!/bin/sh\necho alpha-v1\n", 0o755)]);
+    let (alpha_v2, alpha_v2_hash) =
+        build_zip(&[("alpha.sh", b"#!/bin/sh\necho alpha-v2\n", 0o755)]);
+
+    let mut files = HashMap::new();
+    files.insert("/zeta-1.zip".to_string(), zeta_v1);
+    files.insert("/zeta-2.zip".to_string(), zeta_v2);
+    files.insert("/alpha-1.zip".to_string(), alpha_v1);
+    files.insert("/alpha-2.zip".to_string(), alpha_v2);
+    let server = MockHttpServer::start(files).await;
+
+    // `alpha` sorts alphabetically BEFORE `zeta`, and `alpha` depends on `zeta`.
+    // Previously `hk update *` visited `alpha` first, recursed into `zeta` with `is_explicit=false`,
+    // marked `zeta` visited & skipped (because `zeta` was already installed), and later dropped `zeta`!
+    env.write_manifest(
+        "main",
+        "zeta",
+        &format!(
+            r#"{{
+  "version": "1.0.0",
+  "url": "{url}",
+  "hash": "sha256:{zeta_v1_hash}",
+  "bin": [["zeta.sh", "zeta"]]
+}}"#,
+            url = server.url("/zeta-1.zip")
+        ),
+    );
+    env.write_manifest(
+        "main",
+        "alpha",
+        &format!(
+            r#"{{
+  "version": "1.0.0",
+  "depends": ["zeta"],
+  "url": "{url}",
+  "hash": "sha256:{alpha_v1_hash}",
+  "bin": [["alpha.sh", "alpha"]]
+}}"#,
+            url = server.url("/alpha-1.zip")
+        ),
+    );
+
+    let out = env.run_hk(&["install", "alpha"]);
+    assert!(
+        out.status.success(),
+        "initial install failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(env.root.join("apps/zeta/1.0.0").is_dir());
+    assert!(env.root.join("apps/alpha/1.0.0").is_dir());
+
+    // Bump BOTH manifests to 2.0.0
+    env.write_manifest(
+        "main",
+        "zeta",
+        &format!(
+            r#"{{
+  "version": "2.0.0",
+  "url": "{url}",
+  "hash": "sha256:{zeta_v2_hash}",
+  "bin": [["zeta.sh", "zeta"]]
+}}"#,
+            url = server.url("/zeta-2.zip")
+        ),
+    );
+    env.write_manifest(
+        "main",
+        "alpha",
+        &format!(
+            r#"{{
+  "version": "2.0.0",
+  "depends": ["zeta"],
+  "url": "{url}",
+  "hash": "sha256:{alpha_v2_hash}",
+  "bin": [["alpha.sh", "alpha"]]
+}}"#,
+            url = server.url("/alpha-2.zip")
+        ),
+    );
+
+    // 1. `hk update * --no-buckets` MUST upgrade BOTH `zeta` AND `alpha` to 2.0.0
+    let upd = env.run_hk(&["update", "*", "--no-buckets"]);
+    assert!(
+        upd.status.success(),
+        "update * failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&upd.stdout),
+        String::from_utf8_lossy(&upd.stderr)
+    );
+    assert!(
+        env.root.join("apps/zeta/2.0.0").is_dir(),
+        "P0 regression: dependency 'zeta' was silently skipped during `hk update *`!"
+    );
+    assert!(env.root.join("apps/alpha/2.0.0").is_dir());
+    let zeta_out = Command::new(env.root.join("shims/zeta")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&zeta_out.stdout).trim(), "zeta-v2");
+    let alpha_out = Command::new(env.root.join("shims/alpha")).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&alpha_out.stdout).trim(),
+        "alpha-v2"
+    );
+
+    // 2. Security boundary: `hk bucket add` rejects `ext::` / `fd::` git remote helper URLs
+    let bad_bucket = env.run_hk(&["bucket", "add", "evil", "ext::sh -c id"]);
+    assert!(
+        !bad_bucket.status.success(),
+        "expected bucket add ext:: to be rejected"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_bucket.stderr).contains("invalid git repository URL"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bad_bucket.stderr)
+    );
+
+    // 3. Security boundary: `HAYAKU_MAX_EXTRACT_BYTES` enforces decompression bomb limit
+    let bomb_out = env.run_hk_with_env(
+        &["update", "zeta", "--force", "--no-buckets"],
+        &[("HAYAKU_MAX_EXTRACT_BYTES", "8")],
+    );
+    assert!(
+        !bomb_out.status.success(),
+        "expected extraction to fail when HAYAKU_MAX_EXTRACT_BYTES=8"
+    );
+    assert!(
+        String::from_utf8_lossy(&bomb_out.stderr)
+            .contains("decompressed output exceeds safety limit"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bomb_out.stderr)
+    );
+
+    // 4. Logic closure: `hk update` exits non-zero when a git bucket fails to pull
+    let remote = env.create_git_remote_bucket("broken", &[("dummy", r#"{"version":"1.0"}"#)]);
+    let add_ok = env.run_hk(&["bucket", "add", "broken", remote.to_str().unwrap()]);
+    assert!(add_ok.status.success());
+    fs::remove_dir_all(&remote).unwrap();
+    let fail_upd = env.run_hk(&["update"]);
+    assert!(
+        !fail_upd.status.success(),
+        "expected `hk update` to exit non-zero when bucket pull fails"
+    );
+    assert!(
+        String::from_utf8_lossy(&fail_upd.stderr).contains("broken"),
+        "expected failed bucket name in stderr, got: {}",
+        String::from_utf8_lossy(&fail_upd.stderr)
+    );
+}

@@ -45,14 +45,11 @@ pub async fn run(paths: &ScoopPaths, args: UninstallArgs) -> Result<()> {
         // Warn if other installed apps depend on this app
         let dependents = find_reverse_dependents(&all_installed, &inst.name);
         if !dependents.is_empty() {
-            eprintln!(
-                "{}",
-                ui::style_yellow(&format!(
-                    "WARN  '{}' is required by: {}",
-                    inst.name,
-                    dependents.join(", ")
-                ))
-            );
+            ui::warn(&format!(
+                "'{}' is required by: {}",
+                inst.name,
+                dependents.join(", ")
+            ));
         }
 
         let app_dir = paths.app_dir(&inst.name, is_global);

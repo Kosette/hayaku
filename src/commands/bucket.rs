@@ -116,10 +116,17 @@ async fn run_add(paths: &ScoopPaths, name: &str, repo: Option<&str>, full: bool)
     let url = match repo {
         Some(r) => {
             let trimmed = r.trim();
-            if trimmed.is_empty() || trimmed.starts_with('-') {
+            let lower = trimmed.to_ascii_lowercase();
+            if trimmed.is_empty()
+                || trimmed.starts_with('-')
+                || lower.starts_with("ext::")
+                || lower.starts_with("fd::")
+                || trimmed.chars().any(|c| c.is_control())
+            {
                 return Err(HayakuError::Git {
                     repo: r.to_string(),
-                    message: "invalid git repository URL".into(),
+                    message: "invalid git repository URL (disallowed protocol or characters)"
+                        .into(),
                 });
             }
             trimmed.to_string()
@@ -144,7 +151,7 @@ async fn run_add(paths: &ScoopPaths, name: &str, repo: Option<&str>, full: bool)
     let sp = ui::make_spinner(&mp, name, &format!("cloning {url}..."));
 
     let mut cmd = Command::new("git");
-    cmd.arg("clone").arg("--quiet");
+    cmd.args(["-c", "protocol.ext.allow=never", "clone", "--quiet"]);
     if !full {
         cmd.arg("--depth=1");
     }

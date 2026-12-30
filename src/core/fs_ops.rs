@@ -199,15 +199,28 @@ pub fn validate_path_segment<'a>(name: &'a str, kind: &str) -> Result<&'a str> {
     Ok(trimmed)
 }
 
-/// Validate and join a manifest relative path onto `base`, rejecting `..`, root, or drive prefix traversal.
+/// Validate and join a manifest relative path onto `base`, rejecting `..`, root, drive prefix,
+/// NTFS alternate data streams (`:`), and control characters.
 pub fn safe_join_rel(base: &Path, rel: &str, kind: &str) -> Result<PathBuf> {
     use std::path::Component;
 
     let normalized = rel.trim().replace('\\', "/");
+    if normalized.chars().any(|c| c.is_control()) {
+        return Err(HayakuError::Other(format!(
+            "unsafe {kind} path '{rel}': control characters are not allowed"
+        )));
+    }
     let mut clean = PathBuf::new();
     for comp in Path::new(&normalized).components() {
         match comp {
-            Component::Normal(seg) => clean.push(seg),
+            Component::Normal(seg) => {
+                if seg.to_str().is_none_or(|s| s.contains(':')) {
+                    return Err(HayakuError::Other(format!(
+                        "unsafe {kind} path '{rel}': ':' is not allowed in relative segments"
+                    )));
+                }
+                clean.push(seg);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(HayakuError::Other(format!(
@@ -264,6 +277,62 @@ fn make_writable(path: &Path) {
                 perms.set_readonly(false);
             }
             let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_safe_join_rel_blocks_traversal_ads_and_control_chars() {
+        let base = Path::new("/scoop/apps/demo/current");
+
+        // Valid relative paths
+        assert_eq!(
+            safe_join_rel(base, "bin/sub/tool.exe", "bin").unwrap(),
+            base.join("bin/sub/tool.exe")
+        );
+        assert_eq!(
+            safe_join_rel(base, r".\bin\tool.exe", "bin").unwrap(),
+            base.join("bin/tool.exe")
+        );
+
+        // Traversal, absolute, NTFS ADS (`:`), drive-relative (`C:foo`), control chars, empty
+        for bad in [
+            "../escape.exe",
+            "bin/../../escape.exe",
+            "/etc/passwd",
+            r"\Windows\System32\cmd.exe",
+            "file.exe:ads",
+            "bin/tool.exe:$DATA",
+            "C:relative.exe",
+            "C:\\abs.exe",
+            "bin/bad\0name",
+            "bin/bad\nname",
+            "bin/bad\rname",
+            "",
+            ".",
+        ] {
+            assert!(
+                safe_join_rel(base, bad, "test").is_err(),
+                "expected safe_join_rel to reject {bad:?}"
+            );
+        }
+
+        // validate_path_segment rejects traversal, separators, ADS, control chars
+        assert_eq!(
+            validate_path_segment("MyModule", "psmodule").unwrap(),
+            "MyModule"
+        );
+        for bad in [
+            "", ".", "..", "a/b", r"a\b", "mod:ads", "bad\0mod", "bad\nmod",
+        ] {
+            assert!(
+                validate_path_segment(bad, "psmodule").is_err(),
+                "expected validate_path_segment to reject {bad:?}"
+            );
         }
     }
 }

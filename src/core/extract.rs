@@ -16,22 +16,71 @@ const EXTRACT_PREALLOC_MAX: u64 = 512 * 1024 * 1024; // 512 MiB cap against spoo
 const LZMA_MEM_LIMIT_KB: u32 = 512 * 1024; // 512 MiB dictionary cap against decompression bombs
 const TAR_BLOCK_SIZE: usize = 512;
 
+const DEFAULT_MAX_EXTRACT_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB decompression bomb safety cap
+
+#[derive(Debug, Clone, Copy)]
+struct ExtractBudget {
+    remaining: u64,
+    limit: u64,
+}
+
+impl ExtractBudget {
+    fn from_env() -> Self {
+        let limit = std::env::var("HAYAKU_MAX_EXTRACT_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_EXTRACT_BYTES);
+        Self {
+            remaining: limit,
+            limit,
+        }
+    }
+
+    fn consume(&mut self, bytes: u64, archive_path: &Path) -> Result<()> {
+        if bytes > self.remaining {
+            return Err(HayakuError::Extract {
+                archive: archive_path.display().to_string(),
+                message: format!(
+                    "decompressed output exceeds safety limit ({} bytes); set HAYAKU_MAX_EXTRACT_BYTES to override",
+                    self.limit
+                ),
+            });
+        }
+        self.remaining -= bytes;
+        Ok(())
+    }
+}
+
 /// Stream an archive entry to `out_path` with a 64 KiB `BufWriter`, pre-allocating contiguous
-/// extents for medium/large files (`64 KiB..=512 MiB`) and trimming if actual output is shorter.
+/// extents for medium/large files (`64 KiB..=512 MiB`) and enforcing `budget` against zip/gzip bombs.
 fn write_stream_preallocated<R: io::Read>(
     reader: &mut R,
     out_path: &Path,
     declared_size: Option<u64>,
+    budget: &mut ExtractBudget,
+    archive_path: &Path,
 ) -> Result<()> {
     let out_file = File::create(out_path).map_err(|e| HayakuError::io_path(out_path, e))?;
     let preallocated = match declared_size {
-        Some(sz) if (EXTRACT_PREALLOC_MIN..=EXTRACT_PREALLOC_MAX).contains(&sz) => {
+        Some(sz)
+            if (EXTRACT_PREALLOC_MIN..=EXTRACT_PREALLOC_MAX).contains(&sz)
+                && sz <= budget.remaining =>
+        {
             out_file.set_len(sz).is_ok()
         }
         _ => false,
     };
     let mut writer = BufWriter::with_capacity(EXTRACT_WRITE_BUF, out_file);
-    let copied = io::copy(reader, &mut writer).map_err(|e| HayakuError::io_path(out_path, e))?;
+    let mut limited = reader.take(budget.remaining.saturating_add(1));
+    let copied =
+        io::copy(&mut limited, &mut writer).map_err(|e| HayakuError::io_path(out_path, e))?;
+    if copied > budget.remaining {
+        drop(writer);
+        let _ = fs::remove_file(out_path);
+        return budget.consume(copied, archive_path);
+    }
+    budget.consume(copied, archive_path)?;
     writer
         .flush()
         .map_err(|e| HayakuError::io_path(out_path, e))?;
@@ -398,18 +447,17 @@ fn extract_decompressed_stream<R: Read>(
 
     let safe_name = validate_path_segment(out_name, "compressed output filename")?;
     let out_path = target_dir.join(safe_name);
-    let out_file = File::create(&out_path).map_err(|e| HayakuError::io_path(&out_path, e))?;
-    let mut writer = BufWriter::with_capacity(EXTRACT_WRITE_BUF, out_file);
-    writer
-        .write_all(&head[..n])
-        .map_err(|e| HayakuError::io_path(&out_path, e))?;
-    io::copy(&mut reader, &mut writer).map_err(|e| HayakuError::Extract {
-        archive: archive_path.display().to_string(),
-        message: format!("{codec_label} decompression failed: {e}"),
-    })?;
-    writer
-        .flush()
-        .map_err(|e| HayakuError::io_path(&out_path, e))?;
+    let mut budget = ExtractBudget::from_env();
+    let mut chained = io::Cursor::new(&head[..n]).chain(reader);
+    write_stream_preallocated(&mut chained, &out_path, None, &mut budget, archive_path).map_err(
+        |e| match e {
+            HayakuError::Extract { .. } => e,
+            other => HayakuError::Extract {
+                archive: archive_path.display().to_string(),
+                message: format!("{codec_label} decompression failed: {other}"),
+            },
+        },
+    )?;
     maybe_mark_executable(&out_path, safe_name);
     Ok(())
 }
@@ -721,6 +769,7 @@ fn extract_zip(
     };
 
     let mut matched = 0usize;
+    let mut budget = ExtractBudget::from_env();
     for i in 0..archive.len() {
         let mut entry = match archive.by_index(i) {
             Ok(e) => e,
@@ -761,7 +810,13 @@ fn extract_zip(
                 fs::create_dir_all(parent).map_err(|e| HayakuError::io_path(parent, e))?;
             }
             let declared = entry.size();
-            write_stream_preallocated(&mut entry, &out_path, Some(declared))?;
+            write_stream_preallocated(
+                &mut entry,
+                &out_path,
+                Some(declared),
+                &mut budget,
+                archive_path,
+            )?;
 
             #[cfg(unix)]
             {
@@ -797,6 +852,7 @@ fn extract_tar_reader<R: io::Read>(
     })?;
 
     let mut matched = 0usize;
+    let mut budget = ExtractBudget::from_env();
     for entry_res in entries {
         let mut entry = entry_res.map_err(|e| HayakuError::Extract {
             archive: archive_path.display().to_string(),
@@ -820,7 +876,7 @@ fn extract_tar_reader<R: io::Read>(
                 fs::create_dir_all(parent).map_err(|e| HayakuError::io_path(parent, e))?;
             }
             let declared = entry.header().size().ok();
-            write_stream_preallocated(&mut entry, &out_path, declared)?;
+            write_stream_preallocated(&mut entry, &out_path, declared, &mut budget, archive_path)?;
 
             #[cfg(unix)]
             {
@@ -1629,5 +1685,49 @@ mod tests {
             Path::new("/tmp/clean/pkg.msi")
         };
         assert!(!needs_msi_short_staging(clean_abs));
+    }
+
+    #[test]
+    fn test_extract_budget_stops_decompression_bomb() {
+        let tmp = TempDir::new().unwrap();
+        let out_path = tmp.path().join("bomb.bin");
+        let payload = vec![b'A'; 4096];
+        let mut cursor = io::Cursor::new(&payload);
+        let mut budget = ExtractBudget {
+            remaining: 64,
+            limit: 64,
+        };
+
+        let err = write_stream_preallocated(
+            &mut cursor,
+            &out_path,
+            Some(4096),
+            &mut budget,
+            Path::new("bomb.zip"),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("decompressed output exceeds safety limit"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            !out_path.exists(),
+            "partial output file should be cleaned up when budget is exceeded"
+        );
+
+        // Within-budget write succeeds and decrements remaining bytes accurately
+        let ok_path = tmp.path().join("ok.bin");
+        let mut ok_cursor = io::Cursor::new(b"hello-world");
+        write_stream_preallocated(
+            &mut ok_cursor,
+            &ok_path,
+            Some(11),
+            &mut budget,
+            Path::new("ok.zip"),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&ok_path).unwrap(), b"hello-world");
+        assert_eq!(budget.remaining, 64 - 11);
     }
 }

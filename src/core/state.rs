@@ -259,8 +259,45 @@ pub fn list_app_versions(app_dir: &Path) -> Vec<String> {
         })
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
-    versions.sort();
+    versions.sort_by(|a, b| compare_versions_natural(a, b));
     versions
+}
+
+/// Compare version strings naturally by numeric/text segments (`"9.0"` < `"10.0"` < `"10.2.1"`),
+/// falling back to lexicographical tie-breaking for deterministic ordering.
+fn compare_versions_natural(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut ai = a.as_bytes();
+    let mut bi = b.as_bytes();
+    while !ai.is_empty() && !bi.is_empty() {
+        let a_digit = ai[0].is_ascii_digit();
+        let b_digit = bi[0].is_ascii_digit();
+        if a_digit && b_digit {
+            let a_len = ai.iter().take_while(|c| c.is_ascii_digit()).count();
+            let b_len = bi.iter().take_while(|c| c.is_ascii_digit()).count();
+            let a_num = &ai[..a_len];
+            let b_num = &bi[..b_len];
+            let a_trim = &a_num[a_num.iter().take_while(|&&c| c == b'0').count()..];
+            let b_trim = &b_num[b_num.iter().take_while(|&&c| c == b'0').count()..];
+            let ord = a_trim
+                .len()
+                .cmp(&b_trim.len())
+                .then_with(|| a_trim.cmp(b_trim));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            ai = &ai[a_len..];
+            bi = &bi[b_len..];
+        } else {
+            let ord = ai[0].to_ascii_lowercase().cmp(&bi[0].to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            ai = &ai[1..];
+            bi = &bi[1..];
+        }
+    }
+    ai.len().cmp(&bi.len()).then_with(|| a.cmp(b))
 }
 
 pub fn resolve_install_json(dir: &Path) -> PathBuf {
@@ -278,5 +315,36 @@ pub fn resolve_manifest_json(dir: &Path) -> PathBuf {
         prefixed
     } else {
         dir.join("manifest.json")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compare_versions_natural() {
+        let mut versions = vec![
+            "10.10.0".to_string(),
+            "9.0".to_string(),
+            "10.2.1".to_string(),
+            "10.0".to_string(),
+            "2.0.0".to_string(),
+            "10.2.0-beta.2".to_string(),
+            "10.2.0-beta.10".to_string(),
+        ];
+        versions.sort_by(|a, b| compare_versions_natural(a, b));
+        assert_eq!(
+            versions,
+            vec![
+                "2.0.0",
+                "9.0",
+                "10.0",
+                "10.2.0-beta.2",
+                "10.2.0-beta.10",
+                "10.2.1",
+                "10.10.0",
+            ]
+        );
     }
 }

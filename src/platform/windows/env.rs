@@ -158,6 +158,9 @@ impl EnvBatchImpl {
         }
 
         for k in self.remove_vars {
+            if self.set_vars.keys().any(|sk| sk.eq_ignore_ascii_case(&k)) {
+                continue;
+            }
             if env_key.delete_value(&k).is_ok() {
                 changed = true;
             }

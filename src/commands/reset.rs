@@ -97,13 +97,7 @@ pub async fn run(paths: &ScoopPaths, args: ResetArgs) -> Result<()> {
                 Ok(false) => {}
                 Err(e) => {
                     if reset_all {
-                        eprintln!(
-                            "{}",
-                            ui::style_yellow(&format!(
-                                "WARN  Failed to reset '{}': {e}",
-                                inst.name
-                            ))
-                        );
+                        ui::warn(&format!("Failed to reset '{}': {e}", inst.name));
                         if first_err.is_none() {
                             first_err = Some(e);
                         }
@@ -158,10 +152,7 @@ fn reset_single_app(
     let _lock = match AppLock::try_acquire(paths, &inst.name) {
         Ok(l) => l,
         Err(e) if skip_if_locked => {
-            eprintln!(
-                "{}",
-                ui::style_yellow(&format!("WARN  Skipping locked app '{}'.", inst.name))
-            );
+            ui::warn(&format!("Skipping locked app '{}'.", inst.name));
             let _ = e;
             return Ok(false);
         }
@@ -262,7 +253,9 @@ fn reset_single_app(
         is_global,
     )?;
 
-    env_batch.add_path(&paths.shims_dir(is_global));
+    if !target_resolved.bins.is_empty() {
+        env_batch.add_path(&paths.shims_dir(is_global));
+    }
     if let Some(ref psm) = target_resolved.psmodule {
         let modules_dir = install_psmodule(paths, &inst.name, psm, is_global)?;
         env_batch.add_psmodule_path(&modules_dir);

@@ -26,14 +26,22 @@ struct BucketSyncOutcome {
 
 pub async fn run(paths: &ScoopPaths, args: UpdateArgs, cancel: CancellationToken) -> Result<()> {
     // Phase 1: Concurrent bucket git updates (unless --no-buckets)
-    if !args.no_buckets {
-        update_all_buckets_concurrent(paths, args.quiet, cancel.clone()).await?;
-    }
+    let failed_buckets = if !args.no_buckets {
+        update_all_buckets_concurrent(paths, args.quiet, cancel.clone()).await?
+    } else {
+        Vec::new()
+    };
 
     let update_all = args.all || args.apps.iter().any(|a| a == "*");
 
     // `hk update` with no app args updates buckets only (matching `scoop update`)
     if !update_all && args.apps.is_empty() {
+        if !failed_buckets.is_empty() {
+            return Err(HayakuError::Git {
+                repo: failed_buckets.join(", "),
+                message: format!("{} bucket(s) failed to update", failed_buckets.len()),
+            });
+        }
         return Ok(());
     }
 
@@ -137,6 +145,12 @@ pub async fn run(paths: &ScoopPaths, args: UpdateArgs, cancel: CancellationToken
         if !args.quiet {
             println!("{}", ui::style_green("All apps are up to date!"));
         }
+        if !failed_buckets.is_empty() {
+            return Err(HayakuError::Git {
+                repo: failed_buckets.join(", "),
+                message: format!("{} bucket(s) failed to update", failed_buckets.len()),
+            });
+        }
         return Ok(());
     }
 
@@ -165,21 +179,29 @@ pub async fn run(paths: &ScoopPaths, args: UpdateArgs, cancel: CancellationToken
         execute_plan(paths, plan, opts, cancel.clone()).await?;
     }
 
+    if !failed_buckets.is_empty() {
+        return Err(HayakuError::Git {
+            repo: failed_buckets.join(", "),
+            message: format!("{} bucket(s) failed to update", failed_buckets.len()),
+        });
+    }
+
     Ok(())
 }
 
 /// Update all installed git buckets concurrently with non-blocking streaming progress.
+/// Returns the list of bucket names whose `git pull` failed (if any).
 async fn update_all_buckets_concurrent(
     paths: &ScoopPaths,
     quiet: bool,
     cancel: CancellationToken,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let buckets = paths.list_bucket_names();
     if buckets.is_empty() {
         if !quiet {
             println!("No buckets installed.");
         }
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     if !quiet {
@@ -206,10 +228,10 @@ async fn update_all_buckets_concurrent(
     }
 
     // Print per-bucket pull results immediately so the user sees progress before indexing
-    let mut had_error = false;
+    let mut failed_buckets = Vec::new();
     for outcome in &outcomes {
         if let Some(ref err) = outcome.err {
-            had_error = true;
+            failed_buckets.push(outcome.name.clone());
             eprintln!(
                 "  {} {}: {}",
                 ui::style_red("✗"),
@@ -238,11 +260,11 @@ async fn update_all_buckets_concurrent(
     let _ = tokio::task::spawn_blocking(move || refresh_index(&paths_c)).await;
     idx_sp.finish_and_clear();
 
-    if !quiet && !had_error {
+    if !quiet && failed_buckets.is_empty() {
         println!("{}", ui::style_green("Buckets updated successfully!"));
     }
 
-    Ok(())
+    Ok(failed_buckets)
 }
 
 async fn sync_single_bucket(

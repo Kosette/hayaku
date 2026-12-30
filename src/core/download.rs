@@ -18,6 +18,7 @@ use crate::ui;
 
 const DEFAULT_RANGE_THRESHOLD: u64 = 16 * 1024 * 1024; // 16 MiB
 const RANGE_WRITE_BUF_SIZE: usize = 1024 * 1024; // 1 MiB write-coalescing buffer per slice
+const MAX_PREALLOC_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB cap against spoofed Content-Length headers
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HashAlgo {
@@ -192,15 +193,10 @@ pub async fn download_item(
 
     let cache_path = cache_file_path(ctx.paths, app, version, &item.raw_url);
 
-    // 1. Local `file://` URL support (handles both Unix `file:///tmp/a` and Windows `file:///C:/a%20b`)
+    // 1. Local `file://` URL support (handles Unix `file:///tmp/a` and Windows `file:///C:/a%20b`;
+    //    explicitly rejects remote UNC hosts like `file://attacker/share` to prevent SMB/NTLM leaks).
     if item.fetch_url.starts_with("file://") {
-        let src = url::Url::parse(&item.fetch_url)
-            .ok()
-            .and_then(|u| u.to_file_path().ok())
-            .ok_or_else(|| HayakuError::Download {
-                url: item.fetch_url.clone(),
-                message: "invalid file:// URL".into(),
-            })?;
+        let src = parse_local_file_url(&item.fetch_url)?;
         if !ctx.opts.skip_hash
             && let Some(ref expected) = item.hash
         {
@@ -271,7 +267,9 @@ pub async fn download_item(
     };
 
     let result = match range_probe {
-        Some(probe) if probe.total_len >= range_threshold => {
+        Some(probe)
+            if probe.total_len >= range_threshold && probe.total_len <= MAX_PREALLOC_BYTES =>
+        {
             ui::verbose(&format!(
                 "parallel range download: {} ({} bytes, {} chunks)",
                 probe.final_url, probe.total_len, ctx.opts.chunks
@@ -388,14 +386,43 @@ fn parse_content_range_total(header: &str) -> Option<u64> {
     total_str.parse::<u64>().ok()
 }
 
-fn same_host(a: &str, b: &str) -> bool {
+/// Parse a `file://` URL into a local filesystem path while rejecting remote UNC hosts
+/// (e.g., `file://attacker.example/share/a.zip`) that could leak Windows SMB/NTLM credentials.
+fn parse_local_file_url(raw_url: &str) -> Result<PathBuf> {
+    let parsed = url::Url::parse(raw_url).map_err(|_| HayakuError::Download {
+        url: raw_url.to_string(),
+        message: "invalid file:// URL".into(),
+    })?;
+    if parsed.scheme() != "file" {
+        return Err(HayakuError::Download {
+            url: raw_url.to_string(),
+            message: "expected file:// URL".into(),
+        });
+    }
+    if let Some(host) = parsed.host_str()
+        && !host.is_empty()
+        && !host.eq_ignore_ascii_case("localhost")
+    {
+        return Err(HayakuError::Download {
+            url: raw_url.to_string(),
+            message: format!("remote file:// host '{host}' is not allowed"),
+        });
+    }
+    parsed.to_file_path().map_err(|_| HayakuError::Download {
+        url: raw_url.to_string(),
+        message: "invalid local file:// path".into(),
+    })
+}
+
+fn same_origin(a: &str, b: &str) -> bool {
     let Ok(ua) = url::Url::parse(a) else {
         return false;
     };
     let Ok(ub) = url::Url::parse(b) else {
         return false;
     };
-    ua.host_str().is_some()
+    ua.scheme() == ub.scheme()
+        && ua.host_str().is_some()
         && ua.host_str() == ub.host_str()
         && ua.port_or_known_default() == ub.port_or_known_default()
 }
@@ -447,14 +474,12 @@ async fn download_single_pass_streaming(
         ui::make_spinner(ctx.mp, app, "downloading...")
     };
 
-    const MAX_STREAM_PREALLOC: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB cap against bogus headers
-
     let file = tokio::fs::File::create(dest)
         .await
         .map_err(|e| HayakuError::io_path(dest, e))?;
     // Pre-allocate contiguous extents before sequential streaming from offset 0
     // (zero NTFS VDL zero-fill overhead since writes advance strictly sequentially).
-    let preallocated = if total > 0 && total <= MAX_STREAM_PREALLOC {
+    let preallocated = if total > 0 && total <= MAX_PREALLOC_BYTES {
         file.set_len(total).await.is_ok()
     } else {
         false
@@ -526,11 +551,11 @@ async fn download_parallel_ranged(
 ) -> Result<bool> {
     let url = &probe.final_url;
     let total_len = probe.total_len;
-    // Only forward origin Cookie header to the post-redirect URL if it stayed on the same host
+    // Only forward origin Cookie header to the post-redirect URL if scheme+host+port all match
     let slice_cookie = item
         .cookie
         .as_ref()
-        .filter(|_| same_host(&item.fetch_url, url))
+        .filter(|_| same_origin(&item.fetch_url, url))
         .cloned();
     let chunk_count = ctx.opts.chunks.clamp(2, 16) as u64;
     let chunk_size = total_len.div_ceil(chunk_count);
@@ -731,9 +756,28 @@ async fn download_range_slice(task: RangeSliceTask) -> RangeSliceResult {
 }
 
 async fn stream_range_response(task: &RangeSliceTask, resp: reqwest::Response) -> Result<()> {
+    struct PbRollbackGuard<'a> {
+        pb: &'a ProgressBar,
+        counted: u64,
+        committed: bool,
+    }
+    impl Drop for PbRollbackGuard<'_> {
+        fn drop(&mut self) {
+            if !self.committed && self.counted > 0 {
+                let cur = self.pb.position();
+                self.pb.set_position(cur.saturating_sub(self.counted));
+            }
+        }
+    }
+
     let expected_end = task.end + 1;
     let mut offset = task.start;
     let mut buf_start = task.start;
+    let mut pb_guard = PbRollbackGuard {
+        pb: &task.pb,
+        counted: 0,
+        committed: false,
+    };
     let mut write_buf: Vec<u8> = Vec::with_capacity(RANGE_WRITE_BUF_SIZE);
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = tokio::select! {
@@ -754,6 +798,7 @@ async fn stream_range_response(task: &RangeSliceTask, resp: reqwest::Response) -
         write_buf.extend_from_slice(&bytes);
         offset += len;
         task.pb.inc(len);
+        pb_guard.counted = pb_guard.counted.saturating_add(len);
 
         if write_buf.len() >= RANGE_WRITE_BUF_SIZE {
             let flush_data =
@@ -787,6 +832,7 @@ async fn stream_range_response(task: &RangeSliceTask, resp: reqwest::Response) -
             ),
         });
     }
+    pb_guard.committed = true;
     Ok(())
 }
 
@@ -841,13 +887,6 @@ pub fn verify_file_hash(path: &Path, expected_spec: &str) -> Result<()> {
     Ok(())
 }
 
-/// Compute SHA256 hex digest of bytes (utility helper).
-pub fn sha256_bytes(data: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(data);
-    hex::encode(h.finalize())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -884,20 +923,39 @@ mod tests {
     }
 
     #[test]
-    fn test_content_range_and_same_host_helpers() {
+    fn test_content_range_same_origin_and_file_url_security() {
         assert_eq!(parse_content_range_total("bytes 0-0/123456"), Some(123456));
         assert_eq!(parse_content_range_total("bytes 0-99/100"), Some(100));
         assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
         assert_eq!(parse_content_range_total("invalid"), None);
 
-        assert!(same_host(
+        assert!(same_origin(
             "https://example.com/a/b.zip",
             "https://example.com/cdn/b.zip"
         ));
-        assert!(!same_host(
+        // Cross-host and scheme-downgrade redirects must NOT match same_origin
+        assert!(!same_origin(
             "https://github.com/org/repo/releases/download/v1/a.zip",
             "https://objects.githubusercontent.com/signed/a.zip"
         ));
+        assert!(!same_origin(
+            "https://example.com:8080/a.zip",
+            "http://example.com:8080/a.zip"
+        ));
         assert!(DEFAULT_USER_AGENT.starts_with("Scoop/1.0"));
+
+        // Remote UNC file:// hosts must be rejected to prevent SMB/NTLM credential leaks
+        assert!(parse_local_file_url("file://attacker.example/share/evil.zip").is_err());
+        assert!(parse_local_file_url("file://10.0.0.1/c$/payload.zip").is_err());
+        #[cfg(unix)]
+        {
+            assert!(parse_local_file_url("file:///tmp/local.zip").is_ok());
+            assert!(parse_local_file_url("file://localhost/tmp/local.zip").is_ok());
+        }
+        #[cfg(windows)]
+        {
+            assert!(parse_local_file_url("file:///C:/Temp/local.zip").is_ok());
+            assert!(parse_local_file_url("file://localhost/C:/Temp/local.zip").is_ok());
+        }
     }
 }

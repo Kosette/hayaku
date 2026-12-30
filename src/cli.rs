@@ -213,7 +213,7 @@ pub struct InstallArgs {
     #[arg(short = 'a', long)]
     pub arch: Option<String>,
 
-    /// Skip manifest PowerShell lifecycle scripts (pre_install/post_install)
+    /// Skip manifest PowerShell lifecycle scripts (pre_install/post_install/installer/uninstaller)
     #[arg(long)]
     pub no_scripts: bool,
 

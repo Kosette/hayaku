@@ -39,6 +39,11 @@ pub fn build_install_plan(
     arch: &str,
     independent: bool,
 ) -> Result<InstallPlan> {
+    let explicit_specs: HashMap<String, &AppSpec> = specs
+        .iter()
+        .map(|s| (s.name.to_ascii_lowercase(), s))
+        .collect();
+
     let mut visited: HashSet<String> = HashSet::new();
     let mut visiting: Vec<String> = Vec::new();
     let mut planned_map: HashMap<String, PlannedApp> = HashMap::new();
@@ -51,6 +56,7 @@ pub fn build_install_plan(
             arch,
             independent,
             true,
+            &explicit_specs,
             &mut visited,
             &mut visiting,
             &mut planned_map,
@@ -73,6 +79,7 @@ fn dfs_resolve(
     arch: &str,
     independent: bool,
     explicit: bool,
+    explicit_specs: &HashMap<String, &AppSpec>,
     visited: &mut HashSet<String>,
     visiting: &mut Vec<String>,
     planned_map: &mut HashMap<String, PlannedApp>,
@@ -86,22 +93,29 @@ fn dfs_resolve(
         return Err(HayakuError::DependencyCycle(chain.join(" -> ")));
     }
 
+    // If this node is also explicitly requested in `specs`, always resolve it using its explicit
+    // spec so it is never dropped when first reached as a transitive dependency of another app.
+    let (effective_spec, is_explicit) = match explicit_specs.get(&key) {
+        Some(&exp_spec) => (exp_spec, true),
+        None => (spec, explicit),
+    };
+
     if visited.contains(&key) {
-        if explicit && let Some(node) = planned_map.get_mut(&key) {
+        if is_explicit && let Some(node) = planned_map.get_mut(&key) {
             node.explicit = true;
         }
         return Ok(());
     }
 
-    // If transitive dependency is already installed, no need to reinstall it
-    if !explicit && find_installed_app(paths, &spec.name).is_some() {
+    // If a non-explicit transitive dependency is already installed, skip reinstalling it
+    if !is_explicit && find_installed_app(paths, &effective_spec.name).is_some() {
         visited.insert(key);
         return Ok(());
     }
 
     visiting.push(key.clone());
 
-    let loc = resolve_manifest(paths, spec)?;
+    let loc = resolve_manifest(paths, effective_spec)?;
     let raw_manifest =
         std::fs::read_to_string(&loc.path).map_err(|e| HayakuError::io_path(&loc.path, e))?;
     let manifest = Manifest::parse_str(&raw_manifest, &loc.path.display().to_string())?;
@@ -118,6 +132,7 @@ fn dfs_resolve(
                 arch,
                 false,
                 false,
+                explicit_specs,
                 visited,
                 visiting,
                 planned_map,
@@ -141,7 +156,7 @@ fn dfs_resolve(
             raw_manifest,
             resolved,
             deps: dep_keys,
-            explicit,
+            explicit: is_explicit,
         },
     );
     topo_order.push(key);

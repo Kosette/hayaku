@@ -71,10 +71,7 @@ pub async fn run(paths: &ScoopPaths, args: CleanupArgs) -> Result<()> {
 
             for app in targets {
                 let Ok(_lock) = AppLock::try_acquire(&paths_c, &app.name) else {
-                    eprintln!(
-                        "{}",
-                        ui::style_yellow(&format!("WARN  Skipping locked app '{}'.", app.name))
-                    );
+                    ui::warn(&format!("Skipping locked app '{}'.", app.name));
                     continue;
                 };
 
@@ -91,13 +88,10 @@ pub async fn run(paths: &ScoopPaths, args: CleanupArgs) -> Result<()> {
 
                 // Defensively resolve and verify the active version directory before deleting anything.
                 let Some(active_ver) = resolve_active_version(&app_dir, &app.version) else {
-                    eprintln!(
-                        "{}",
-                        ui::style_yellow(&format!(
-                            "WARN  Skipping '{}': unable to verify active version directory.",
-                            app.name
-                        ))
-                    );
+                    ui::warn(&format!(
+                        "Skipping '{}': unable to verify active version directory.",
+                        app.name
+                    ));
                     continue;
                 };
 
@@ -130,13 +124,7 @@ pub async fn run(paths: &ScoopPaths, args: CleanupArgs) -> Result<()> {
                             app_removed.push(ver);
                         }
                         Err(e) => {
-                            eprintln!(
-                                "{}",
-                                ui::style_yellow(&format!(
-                                    "WARN  Failed to remove {} {}: {e}",
-                                    app.name, ver
-                                ))
-                            );
+                            ui::warn(&format!("Failed to remove {} {}: {e}", app.name, ver));
                             if first_err.is_none() {
                                 first_err = Some(e);
                             }

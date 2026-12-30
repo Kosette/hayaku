@@ -25,25 +25,25 @@ A standalone, pure-Rust CLI replacement for [Scoop](https://scoop.sh) on Windows
 | `hk prefix <app>` | — | Print the `current` installation directory of an installed app (`-g`) |
 
 Global flags: `--no-color`, `-v / --verbose` (diagnostic trace to stderr; also `HAYAKU_VERBOSE=1`), `-j / --jobs <N>` (default `4`, or `2` with `--hdd`), `--hdd` (opt-in HDD mode: sequential downloads, single-threaded extraction/deletion, and `chunks=1` to minimize NTFS fragmentation and VDL zero-fill).  
-Config & environment overrides: `config.json` supports `"hdd_mode": true`, `"proxy"`, and `"user_agent"`; environment overrides include `HAYAKU_HDD_MODE=1|0`, `HAYAKU_IO_THREADS` (default `2`, or `1` in HDD mode), `HAYAKU_RANGE_THRESHOLD` (default `16 MiB`), and `HAYAKU_USER_AGENT`.
+Config & environment overrides: `config.json` supports `"hdd_mode": true`, `"use_lessmsi": true` (and legacy `"msiextract_use_lessmsi"`), `"proxy"`, and `"user_agent"`; environment overrides include `HAYAKU_HDD_MODE=1|0`, `HAYAKU_IO_THREADS` (default `2`, or `1` in HDD mode), `HAYAKU_RANGE_THRESHOLD` (default `16 MiB`), `HAYAKU_MAX_EXTRACT_BYTES` (default `16 GiB`), and `HAYAKU_USER_AGENT`.
 
 ## Manifest & Archive Support
 
-- **Manifest fields**: `version`, `url` (including `#/rename` fragments and `file://`), `hash` (`sha256`, `sha512`, `sha1`, `md5`), `cookie`, `extract_dir`, `extract_to`, `innosetup`, `bin`, `shortcuts`, `persist`, `psmodule`, `env_add_path`, `env_set`, `depends`, `suggest`, `notes`, `architecture` (`64bit`/`32bit`/`arm64`), `pre_install`, `post_install`, `pre_uninstall`, `post_uninstall`, `installer`, `uninstaller`.
+- **Manifest fields**: `version`, `url` (including `#/rename` fragments and local `file://`), `hash` (`sha256`, `sha512`, `sha1`, `md5`), `cookie`, `extract_dir`, `extract_to`, `innosetup`, `bin`, `shortcuts`, `persist`, `psmodule`, `env_add_path`, `env_set`, `depends`, `suggest`, `notes`, `architecture` (`64bit`/`32bit`/`arm64`), `pre_install`, `post_install`, `pre_uninstall`, `post_uninstall`, `installer`, `uninstaller`.
 - **Template variables**: Expands `$dir`, `$original_dir`, `$persist_dir`, `$version`, `$app`, `$fname`, `$architecture`, `$scoopdir`, `$globaldir`, `$bucketsdir`, `$cachedir` (with backtick escape `` `$var ``).
 - **Archive extraction**:
-  - **Built-in (no external tools)**: `.zip`, `.nupkg`, `.tar`, `.tar.gz`/`.tgz`, `.tar.xz`/`.txz` (streamed directly via `lzma-rust2` without temp `.tar` files), `.tar.bz2`/`.tbz2`, `.tar.zst`/`.tzst`, `.7z`, and single-file `.gz`/`.xz`/`.lzma`/`.bz2`/`.zst`.
-  - **External tool fallback / requirements**: `.msi` uses Windows `msiexec.exe`; `innosetup: true` requires `innounp` (in `PATH` or Scoop `shims/`); encrypted or unsupported `.7z` filters fall back to `7z`; `bucket add` / `update` invoke `git`.
+  - **Built-in (no external tools)**: `.zip`, `.nupkg`, `.tar`, `.tar.gz`/`.tgz`, `.tar.xz`/`.txz` (streamed directly via `lzma-rust2` without temp `.tar` files), `.tar.lzma`/`.tlz`, `.tar.bz2`/`.tbz2`/`.tbz`/`.tb2`/`.tz2`, `.tar.zst`/`.tzst`, `.7z`/`.7z.exe`, and single-file `.gz` (honoring RFC 1952 `FNAME`, multi-member streams, and embedded `.tar` streams), `.xz`, `.lzma`, `.bz2`, `.zst`.
+  - **External tool fallback / requirements**: `.msi` uses Windows `msiexec.exe` (serialized across concurrent installs with `lessmsi` opt-in via `"use_lessmsi": true` and automatic fallback, unwrapping `SourceDir\`); `innosetup: true` requires `innounp`; `.rar`/`.cab`/`.lzh`/`.lha`/`.iso`/`.wim`/`.001`, encrypted/unsupported `.7z`, and non-Deflate `.zip` archives fall back to `7z`; helper binaries are discovered via Scoop's `apps/<tool>/current/` → `shims/` → `PATH`; `bucket add` / `update` invoke `git`.
 
 ## Architecture Notes
 
-- **Binary index cache (`rkyv` + `memmap2`)**: Local buckets are indexed into `cache/.hayaku-index.bin` and validated via `.git/HEAD` and directory `mtime` without spawning `git`. On changes, only dirty buckets are re-scanned with bounded disk concurrency.
-- **Async DAG pipeline (`tokio`)**: Network downloads use Windows SChannel (`native-tls`) on Windows with HTTP/2, Scoop-compatible User-Agent, 15-hop redirect resolution, `HEAD` + `Range: bytes=0-0` probing, 1 MiB write-coalesced parallel `Range` chunks (≥ 16 MiB), and `set_len` extent pre-allocation on sequential downloads and extracted files (64 KiB–512 MiB). Opt-in `--hdd` / `"hdd_mode": true` switches to strictly sequential single-stream I/O (`chunks=1`, `io_threads=1`, `jobs=2`).
+- **Binary index cache (`rkyv` + `memmap2`)**: Local buckets are indexed into `cache/.hayaku-index.bin` and validated via `.git/HEAD` and directory `mtime` without spawning `git`. On updates, dirty git buckets are patched incrementally via `git diff --name-status --no-renames -z` (falling back to a bounded-concurrency bucket scan when needed).
+- **Async DAG pipeline (`tokio`)**: Network downloads use Windows SChannel (`native-tls`) on Windows with HTTP/2, Scoop-compatible User-Agent, 15-hop redirect resolution (same-origin cookie/auth enforcement), `HEAD` + `Range: bytes=0-0` probing, 1 MiB write-coalesced parallel `Range` chunks (≥ 16 MiB), and `set_len` extent pre-allocation on sequential downloads (capped at 4 GiB) and extracted files (64 KiB–512 MiB). Opt-in `--hdd` / `"hdd_mode": true` switches to strictly sequential single-stream I/O (`chunks=1`, `io_threads=1`, `jobs=2`).
 - **Safety & Windows integration**:
-  - Rejects path traversal in app/bucket/version names, archive entries (zip-slip), `extract_to`, `persist`, `bin`, `shortcuts`, and `psmodule`.
+  - Rejects path traversal, NTFS alternate data streams (`:`), and control characters in app/bucket/version names, archive entries (zip-slip), `extract_to`, `persist`, `bin`, `shortcuts`, and `psmodule`; blocks remote UNC `file://` hosts and `git` `ext::`/`fd::` protocols; caps total decompressed output per archive (`HAYAKU_MAX_EXTRACT_BYTES`, default 16 GiB).
   - Unlinks NTFS junctions/symlinks without traversing into `persist/` during reinstall, cleanup, reset, or uninstall.
   - Uses per-app advisory file locks (`cache/.locks/`) so read queries and independent app operations do not block each other.
-  - Serializes lifecycle scripts and Registry environment updates (preserving `REG_EXPAND_SZ`), ensures `shims/` is on `PATH`, propagates `env_set`/`env_add_path` before `post_install`, and broadcasts `WM_SETTINGCHANGE` once per command.
+  - Escapes arguments in generated `.ps1`/`.cmd` shims, serializes lifecycle scripts and Registry environment updates (preserving `REG_EXPAND_SZ`), ensures `shims/` is on `PATH`, propagates `env_set`/`env_add_path` before `post_install`, and broadcasts `WM_SETTINGCHANGE` once per command.
   - Creates Start Menu `.lnk` shortcuts via native Windows COM (`IShellLinkW`).
 
 ## Known Limitations
@@ -67,7 +67,7 @@ cargo test
 
 # Lint check (Linux + Windows GNU target)
 cargo clippy --all-targets -- -D warnings
-cargo clippy --locked --target x86_64-pc-windows-gnu -- -D warnings
+cargo clippy --all-targets --locked --target x86_64-pc-windows-gnu -- -D warnings
 
 # Run synthetic 5,000-manifest benchmark
 cargo bench --bench perf_bench
